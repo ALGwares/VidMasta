@@ -108,12 +108,9 @@ public class VideoSearch {
 
     for (int i = titleParts.title.length() - 1; i > -1 && titleEndIndex == -1; i--) {
       Matcher yearMatcher = yearPattern.matcher(titleParts.title.substring(i));
-      while (!yearMatcher.hitEnd()) {
-        if (yearMatcher.find()) {
-          titleParts.year = yearMatcher.group();
-          titleEndIndex = yearMatcher.start() + i;
-          break;
-        }
+      if (Regex.find(yearMatcher)) {
+        titleParts.year = yearMatcher.group();
+        titleEndIndex = yearMatcher.start() + i;
       }
     }
 
@@ -133,32 +130,22 @@ public class VideoSearch {
     Collection<Integer> indexes = new ArrayList<Integer>(4);
 
     Matcher typeMatcher = Regex.matcher(105, titleName);
-    while (!typeMatcher.hitEnd()) {
-      if (typeMatcher.find()) {
-        if (Debug.DEBUG) {
-          Debug.print('\'' + typeMatcher.group() + "' ");
-        }
-        indexes.add(typeMatcher.start());
-        break;
+    if (Regex.find(typeMatcher)) {
+      if (Debug.DEBUG) {
+        Debug.print('\'' + typeMatcher.group() + "' ");
       }
+      indexes.add(typeMatcher.start());
     }
 
     Matcher yearMatcher = Regex.matcher(106, titleName);
-    while (!yearMatcher.hitEnd()) {
-      if (yearMatcher.find()) {
-        indexes.add(yearMatcher.start());
-        titleParts.year = yearMatcher.group().trim();
-        break;
-      }
+    if (Regex.find(yearMatcher)) {
+      indexes.add(yearMatcher.start());
+      titleParts.year = yearMatcher.group().trim();
     }
 
     if (isTVShow) {
       Matcher tvBoxSetAndEpisodeMatcher = Regex.matcher(107, titleName);
-      while (!tvBoxSetAndEpisodeMatcher.hitEnd()) {
-        if (!tvBoxSetAndEpisodeMatcher.find()) {
-          continue;
-        }
-
+      if (Regex.find(tvBoxSetAndEpisodeMatcher)) {
         String tvBoxSetAndEpisode = tvBoxSetAndEpisodeMatcher.group();
         if (Debug.DEBUG) {
           Debug.print("TV BoxSet/S&E/E: '" + tvBoxSetAndEpisode + "' ");
@@ -177,18 +164,14 @@ public class VideoSearch {
           }
         }
         indexes.add(tvBoxSetAndEpisodeMatcher.start());
-        break;
       }
     } else {
       Matcher movieBoxSetMatcher = Regex.matcher(239, titleName);
-      while (!movieBoxSetMatcher.hitEnd()) {
-        if (movieBoxSetMatcher.find()) {
-          if (Debug.DEBUG) {
-            Debug.print("Movie BoxSet: '" + movieBoxSetMatcher.group() + "' ");
-          }
-          indexes.add(movieBoxSetMatcher.start());
-          break;
+      if (Regex.find(movieBoxSetMatcher)) {
+        if (Debug.DEBUG) {
+          Debug.print("Movie BoxSet: '" + movieBoxSetMatcher.group() + "' ");
         }
+        indexes.add(movieBoxSetMatcher.start());
       }
     }
 
@@ -215,6 +198,13 @@ public class VideoSearch {
     }
     if (format.equals(Constant.HD720)) {
       return hasType(title, 600) && !hasType(title, 82);
+    }
+    // A 1080 HD title can mention 2K or 4K (such as a 4K remaster), so it isn't 1440 HD or 2160 HD
+    if (format.equals(Constant.HD1440)) {
+      return hasType(title, 985) && !hasType(title, 83) && !hasType(title, 986);
+    }
+    if (format.equals(Constant.HD2160)) {
+      return hasType(title, 986) && !hasType(title, 83);
     }
     return hasType(title, 83);
   }
@@ -373,10 +363,8 @@ public class VideoSearch {
     int index = -1;
 
     Matcher numMatcher = Regex.matcher(214, title);
-    while (!numMatcher.hitEnd()) {
-      if (numMatcher.find()) {
-        index = numMatcher.end();
-      }
+    while (Regex.find(numMatcher)) {
+      index = numMatcher.end();
     }
 
     if (index == -1) {

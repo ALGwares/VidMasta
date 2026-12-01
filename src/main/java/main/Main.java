@@ -10,16 +10,18 @@ import java.awt.EventQueue;
 import java.awt.Frame;
 import java.awt.Rectangle;
 import java.io.File;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.io.RandomAccessFile;
+import java.math.BigInteger;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
-import java.rmi.Naming;
-import java.rmi.Remote;
-import java.rmi.RemoteException;
-import java.rmi.registry.LocateRegistry;
-import java.rmi.server.UnicastRemoteObject;
+import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Locale;
@@ -55,14 +57,17 @@ import util.MediaPlayer;
 import util.ModClass;
 import util.ThreadUtil;
 import util.ThrowableUtil;
+import util.WindowsUtil;
 import util.Worker;
 
 public class Main implements WorkerListener {
 
   private static final long SHUTDOWN_TIMEOUT_SECS = 30;
+  private static final String INSTANCE_FILE = Constant.APP_DIR + "instance" + Constant.TXT;
   private static File appLockFile;
   private static FileChannel appLockFileChannel;
   private static FileLock appLockFileLock;
+  private static volatile ServerSocket instanceServer;
   private static Thread releaseSingleInstanceShutdownHook;
   private static volatile Frame mainFrame;
   private final GuiListener gui;
@@ -141,6 +146,7 @@ public class Main implements WorkerListener {
         // as when it waits for disk writes that stalled), long after VidMasta's window is gone, and BiglyBT's own way out (System.exit()) doesn't work
         // during shutdown.
         ThreadUtil.haltIfShutdownHangs(SHUTDOWN_TIMEOUT_SECS);
+        stopAnsweringInstances();
         gui.saveUserSettings();
         gui.savePlaylist();
         AbstractWorker.shutdown();
@@ -148,8 +154,8 @@ public class Main implements WorkerListener {
         gui.stopPosterCacher();
         Connection.stopStatusBar();
         StreamingTorrentUtil.stopPlayer();
-        releaseSingleInstance();
         Magnet.stopAzureus();
+        releaseSingleInstance(); // Only once BiglyBT has stopped, so that an instance started meanwhile waits instead of running a second BiglyBT
       }
     });
 
@@ -203,25 +209,24 @@ public class Main implements WorkerListener {
     Magnet.initIpFilter();
     MediaPlayer.install();
     cleanUpAppDir();
+    if (Constant.WINDOWS) {
+      Worker.submit(WindowsUtil::removePeerBlock);
+    }
   }
 
+  // Only one instance runs per user: the one that holds the lock on the app folder's lock file. It listens on a local-only port, which it writes to a file
+  // in the app folder with a random token, so that a second instance can bring its window to the front before exiting. (An RMI registry on port 1099 used to do
+  // that, but it was reachable from the network, and that port is shared by every user and Java program on the computer.) An instance that is quitting no
+  // longer answers, and a second instance waits for it to quit instead.
   private static void singleInstance() {
     try {
-      if (showMainFrame()) {
-        if (Debug.DEBUG) {
-          Debug.println("Only 1 instance of " + Constant.APP_TITLE + " can run.");
-        }
-        System.exit(-1);
-      }
       appLockFile = new File(Constant.APP_DIR + "lock");
-      if (appLockFile.exists()) {
-        IO.fileOp(appLockFile, IO.RM_FILE);
-      }
       appLockFileChannel = new RandomAccessFile(appLockFile, "rw").getChannel();
-      appLockFileLock = appLockFileChannel.tryLock();
+      if ((appLockFileLock = appLockFileChannel.tryLock()) == null && !showRunningInstance()) {
+        appLockFileLock = awaitQuittingInstance();
+      }
       if (appLockFileLock == null) {
         IO.close(appLockFileChannel);
-        showMainFrame();
         if (Debug.DEBUG) {
           Debug.println("Only 1 instance of " + Constant.APP_TITLE + " can run.");
         }
@@ -232,29 +237,91 @@ public class Main implements WorkerListener {
         Debug.print(e);
       }
     }
-    try {
-      LocateRegistry.createRegistry(1099);
-    } catch (Exception e) {
-      if (Debug.DEBUG) {
-        Debug.println(e);
+
+    Thread instanceListener = new Thread(Main::listenForInstances, "single instance listener");
+    instanceListener.setDaemon(true);
+    instanceListener.start();
+  }
+
+  private static void listenForInstances() {
+    try (ServerSocket server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+      instanceServer = server;
+      String token = new BigInteger(128, new SecureRandom()).toString(Character.MAX_RADIX);
+      IO.write(INSTANCE_FILE, server.getLocalPort() + " " + token);
+      while (!server.isClosed()) {
+        try (Socket socket = server.accept()) {
+          socket.setSoTimeout(5000);
+          if (token.equals(readLine(socket.getInputStream(), token.length() + 2))) {
+            Frame frame = mainFrame;
+            if (frame != null) {
+              EventQueue.invokeLater(() -> UI.show(frame)); // Swing isn't thread-safe
+            }
+          }
+        } catch (Exception e) {
+          if (Debug.DEBUG && !server.isClosed()) {
+            Debug.print(e);
+          }
+        }
       }
-    }
-    try {
-      Naming.rebind(RemoteSingleInstance.NAME, new RemoteSingleInstance());
     } catch (Exception e) {
       if (Debug.DEBUG) {
-        Debug.println(e);
+        Debug.print(e);
       }
     }
   }
 
-  private static boolean showMainFrame() {
-    try {
-      ((RemoteInstance) Naming.lookup(RemoteSingleInstance.NAME)).showMainFrame();
-      return true;
-    } catch (Exception e) {
-      return false;
+  // At most maxLength characters of the first line, so that a program that connects can't make this read go on and on
+  private static String readLine(InputStream is, int maxLength) throws Exception {
+    StringBuilder line = new StringBuilder(maxLength);
+    for (int b; line.length() < maxLength && (b = is.read()) != -1 && b != '\n';) {
+      line.append((char) b);
     }
+    return line.toString().trim();
+  }
+
+  // Asks the running instance to show its window, and returns whether it got the request. It writes its port right after it starts, so this waits a few
+  // seconds for that.
+  private static boolean showRunningInstance() {
+    for (int i = 0; i < 20; i++) {
+      try {
+        String[] portAndToken = IO.read(INSTANCE_FILE).trim().split(" ", 2);
+        try (Socket socket = new Socket()) {
+          socket.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), Integer.parseInt(portAndToken[0])), 2000);
+          OutputStream os = socket.getOutputStream();
+          os.write((portAndToken[1] + Constant.STD_NEWLINE).getBytes(Constant.UTF8));
+          os.flush();
+          return true;
+        }
+      } catch (Exception e) {
+        if (Debug.DEBUG) {
+          Debug.println(e);
+        }
+        try {
+          Thread.sleep(250);
+        } catch (InterruptedException e2) {
+          return false;
+        }
+      }
+    }
+    return false;
+  }
+
+  // Waits for an instance that holds the lock but doesn't answer, because it's quitting, to release the lock. It stops answering as it starts to quit, and
+  // releases the lock only once BiglyBT has stopped (or its shutdown is halted), so that this instance doesn't run a second BiglyBT on the same folder
+  // meanwhile. Returns the lock, or null if it's still held.
+  private static FileLock awaitQuittingInstance() throws Exception {
+    for (long endTime = System.currentTimeMillis() + (SHUTDOWN_TIMEOUT_SECS + 10) * 1000; System.currentTimeMillis() < endTime;) {
+      try {
+        Thread.sleep(250);
+      } catch (InterruptedException e) {
+        return null;
+      }
+      FileLock lock = appLockFileChannel.tryLock();
+      if (lock != null) {
+        return lock;
+      }
+    }
+    return null;
   }
 
   static void removeTempFiles() {
@@ -267,11 +334,20 @@ public class Main implements WorkerListener {
     IO.fileOp(Constant.TEMP_DIR, IO.RM_DIR);
   }
 
+  // Stops answering other instances, so that one started from now on waits for this one to quit (awaitQuittingInstance)
+  static void stopAnsweringInstances() {
+    if (appLockFileLock != null) {
+      IO.close(instanceServer);
+      IO.fileOp(INSTANCE_FILE, IO.RM_FILE);
+    }
+  }
+
+  // The lock file stays: deleting it after the lock is released could delete the lock file of an instance that just started
   static void releaseSingleInstance() {
     if (appLockFileLock != null) {
+      stopAnsweringInstances();
       IO.release(appLockFileLock);
       IO.close(appLockFileChannel);
-      IO.fileOp(appLockFile, IO.RM_FILE);
     }
   }
 
@@ -393,6 +469,9 @@ public class Main implements WorkerListener {
   @Override
   public void torrentSearchStarted(ContentType contentType, int row, Video video, VideoStrExportListener strExportListener) {
     if (isTorrentSearchDone()) {
+      if (strExportListener == null && gui.canDownloadWithPlaylist()) { // Other downloaders don't use BiglyBT, so the kill switch doesn't block them
+        Magnet.warnIfNetworkAdapterNotConnected(gui);
+      }
       Magnet.startAzureus(gui);
       startPrefetcher(torrentFinder = new VideoFinder(gui, contentType, row, video, strExportListener));
       torrentFinder.execute();
@@ -401,6 +480,9 @@ public class Main implements WorkerListener {
 
   @Override
   public Future<?> torrentSearchStarted(Video video) {
+    if (gui.canDownloadWithPlaylist()) {
+      Magnet.warnIfNetworkAdapterNotConnected(gui);
+    }
     Magnet.startAzureus(gui);
     AbstractWorker<?> videoFinder = new VideoFinder(gui, ContentType.DOWNLOAD1, -1, video, null);
     videoFinder.execute();
@@ -458,8 +540,40 @@ public class Main implements WorkerListener {
   }
 
   @Override
+  public void playMagnetLink(String magnetLink, String name) {
+    playWhenAzureusStarts(() -> StreamingTorrentUtil.stream(magnetLink, name, true));
+  }
+
+  @Override
+  public void playTorrentFile(File torrentFile) {
+    playWhenAzureusStarts(StreamingTorrentUtil.torrentFileStreamer(torrentFile)); // Reads the file now, before the drop or paste is done
+  }
+
+  // The playlist needs BiglyBT to have started, which takes a while the first time
+  private void playWhenAzureusStarts(Runnable play) {
+    Magnet.warnIfNetworkAdapterNotConnected(gui);
+    Magnet.startAzureus(gui);
+    Worker.submit(() -> {
+      try {
+        Magnet.waitForAzureusToStart();
+        play.run();
+      } catch (Exception e) {
+        gui.error(e);
+      }
+    });
+  }
+
+  @Override
+  public void networkSettingsChanged() {
+    if (gui != null) {
+      Magnet.changeNetworkSettings(gui);
+    }
+  }
+
+  @Override
   public void reloadGroup(PlaylistItem playlistItem) {
     if (isWorkDone(streamingTorrentReloader)) {
+      Magnet.warnIfNetworkAdapterNotConnected(gui);
       (streamingTorrentReloader = StreamingTorrentUtil.torrentReloader(playlistItem)).execute();
     }
   }
@@ -510,7 +624,7 @@ public class Main implements WorkerListener {
       IO.fileOp(cleanVersion, IO.MK_FILE);
 
       Pattern filenameRegex = Pattern.compile("(?!((" + Pattern.quote(cleanVersion.getName()) + ")|(" + Pattern.quote(Constant.UPDATE_FILE) + ")|("
-              + Pattern.quote(Constant.USER_SETTINGS) + ")|(" + Pattern.quote(Magnet.VUZE_VERSION) + ")|(" + Pattern.quote(Constant.PEER_BLOCK_CONF_VERSION)
+              + Pattern.quote(Constant.USER_SETTINGS) + ")|(" + Pattern.quote(Magnet.VUZE_VERSION)
               + ")|(" + Pattern.quote(Str.get(697)) + ")|(" + Pattern.quote(Str.get(899)) + ")|(" + Pattern.quote(Str.get(911)) + ")|(" + Pattern.quote(Str.get(
               Constant.WINDOWS ? 836 : (Constant.MAC ? 840 : 844))) + ")|(" + Pattern.quote(AppUpdater.APP_UPDATER)
               + ")))((clean[\\d\\.]++)|(update\\d*+\\.txt)|(userSettings\\d*+\\.txt)|(vuze\\d*+)|(biglybt\\d*+)|(ipfilter[\\d\\.]*+)"
@@ -583,27 +697,5 @@ public class Main implements WorkerListener {
         System.setProperty("msgComponentPreferredHeight", "85");
       }
     }
-  }
-
-  private static class RemoteSingleInstance extends UnicastRemoteObject implements RemoteInstance {
-
-    private static final long serialVersionUID = 1L;
-    static final String NAME = "//localhost/" + Constant.APP_TITLE;
-
-    RemoteSingleInstance() throws RemoteException {
-      super(0);
-    }
-
-    @Override
-    public void showMainFrame() {
-      if (mainFrame != null) {
-        UI.show(mainFrame);
-      }
-    }
-  }
-
-  private interface RemoteInstance extends Remote {
-
-    void showMainFrame() throws RemoteException;
   }
 }

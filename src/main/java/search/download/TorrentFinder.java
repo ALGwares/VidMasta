@@ -248,11 +248,8 @@ public class TorrentFinder extends Worker {
     Matcher titleMatcher = Regex.matcher(48, sourceCode);
 
     while (!titleMatcher.hitEnd() && counter1 != counter1Max) {
-      if (isCancelled()) {
+      if (isCancelled() || !Regex.find(titleMatcher)) {
         break;
-      }
-      if (!titleMatcher.find()) {
-        continue;
       }
 
       String videoStr = Regex.match(sourceCode.substring(titleMatcher.end()), 49), titleName = Regex.match(videoStr, 51);
@@ -414,25 +411,19 @@ public class TorrentFinder extends Worker {
     }
 
     Matcher numListMatcher = Regex.matcher(216, titleName);
-    while (!numListMatcher.hitEnd()) {
-      if (numListMatcher.find()) {
-        for (String num : Regex.split(numListMatcher.group().trim(), 705)) {
-          if ((Regex.isMatch(num, "\\d++") && season == Integer.parseInt(num)) || num.equalsIgnoreCase(seasonRomanNumeral)) {
-            if (Debug.DEBUG) {
-              Debug.println("\tCorrect Season!");
-            }
-            return true;
+    while (Regex.find(numListMatcher)) {
+      for (String num : Regex.split(numListMatcher.group().trim(), 705)) {
+        if ((Regex.isMatch(num, "\\d++") && season == Integer.parseInt(num)) || num.equalsIgnoreCase(seasonRomanNumeral)) {
+          if (Debug.DEBUG) {
+            Debug.println("\tCorrect Season!");
           }
+          return true;
         }
       }
     }
 
     Matcher seasonMatcher = Regex.matcher(215, titleName);
-    while (!seasonMatcher.hitEnd()) {
-      if (!seasonMatcher.find()) {
-        continue;
-      }
-
+    while (Regex.find(seasonMatcher)) {
       String seasonNum = Regex.replaceAll(seasonMatcher.group(), 217);
       if (Debug.DEBUG) {
         Debug.print("\tseasonNum: '" + seasonNum + '\'');
@@ -548,11 +539,9 @@ public class TorrentFinder extends Worker {
     }
 
     Matcher numMatcher = Regex.matcher(211, title2);
-    while (!numMatcher.hitEnd()) {
-      if (numMatcher.find()) {
-        String tempTitle = title2.substring(0, numMatcher.start());
-        return title1.startsWith(tempTitle) || title1.startsWith(Regex.replaceFirst(tempTitle, 212));
-      }
+    if (Regex.find(numMatcher)) {
+      String tempTitle = title2.substring(0, numMatcher.start());
+      return title1.startsWith(tempTitle) || title1.startsWith(Regex.replaceFirst(tempTitle, 212));
     }
     return false;
   }

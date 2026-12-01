@@ -144,12 +144,16 @@ public class Regex {
   public static String cleanAbbreviations(String str) {
     StringBuffer result = new StringBuffer(16);
     Matcher matcher = matcher(772, str);
-    while (!matcher.hitEnd()) {
-      if (matcher.find()) {
-        matcher.appendReplacement(result, Matcher.quoteReplacement(replaceAll(matcher.group(), 773)));
-      }
+    while (find(matcher)) {
+      matcher.appendReplacement(result, Matcher.quoteReplacement(replaceAll(matcher.group(), 773)));
     }
     return matcher.appendTail(result).toString();
+  }
+
+  // Finds the next match. Like a loop on !hitEnd() it stops once a search reaches the end of the input, but it also stops when a search fails before the end
+  // (as one with an anchored regex, such as \A or ^, does), where such a loop would search again forever: a failed search fails the same way every time.
+  public static boolean find(Matcher matcher) {
+    return !matcher.hitEnd() && matcher.find();
   }
 
   public static String toFileName(String str) {
@@ -170,23 +174,15 @@ public class Regex {
 
   public static String firstMatch(String input, String regex) {
     Matcher matcher = matcher(regex, input);
-    while (!matcher.hitEnd()) {
-      if (matcher.find()) {
-        return matcher.group().trim();
-      }
-    }
-
-    return "";
+    return find(matcher) ? matcher.group().trim() : "";
   }
 
   public static List<String> allMatches(String input, int regexIndex) {
     List<String> result = new ArrayList<String>(8);
 
     Matcher matcher = matcher(regexIndex, input);
-    while (!matcher.hitEnd()) {
-      if (matcher.find()) {
-        result.add(matcher.group().trim());
-      }
+    while (find(matcher)) {
+      result.add(matcher.group().trim());
     }
 
     return result;
@@ -200,26 +196,12 @@ public class Regex {
     List<String> result = new ArrayList<String>(8);
 
     Matcher startMatcher = matcher(startRegex, input);
-    while (!startMatcher.hitEnd()) {
-      if (!startMatcher.find()) {
-        continue;
-      }
-
-      int startRegexEnd = startMatcher.end(), endIndex = -1;
-
+    while (find(startMatcher)) {
+      int startRegexEnd = startMatcher.end();
       Matcher endMatcher = matcher(endRegex, input).region(startRegexEnd, input.length());
-      while (!endMatcher.hitEnd()) {
-        if (endMatcher.find()) {
-          endIndex = endMatcher.start();
-          break;
-        }
+      if (find(endMatcher)) {
+        result.add(input.substring(startRegexEnd, endMatcher.start()).trim());
       }
-
-      if (endIndex == -1) {
-        continue;
-      }
-
-      result.add(input.substring(startRegexEnd, endIndex).trim());
     }
 
     return result;
@@ -231,29 +213,13 @@ public class Regex {
 
   public static String match(String input, String startRegex, String endRegex) {
     Matcher startMatcher = matcher(startRegex, input);
-    while (!startMatcher.hitEnd()) {
-      if (!startMatcher.find()) {
-        continue;
-      }
-
-      int startRegexEnd = startMatcher.end(), endIndex = -1;
-
-      Matcher endMatcher = matcher(endRegex, input).region(startRegexEnd, input.length());
-      while (!endMatcher.hitEnd()) {
-        if (endMatcher.find()) {
-          endIndex = endMatcher.start();
-          break;
-        }
-      }
-
-      if (endIndex == -1) {
-        return "";
-      }
-
-      return input.substring(startRegexEnd, endIndex).trim();
+    if (!find(startMatcher)) {
+      return "";
     }
 
-    return "";
+    int startRegexEnd = startMatcher.end();
+    Matcher endMatcher = matcher(endRegex, input).region(startRegexEnd, input.length());
+    return find(endMatcher) ? input.substring(startRegexEnd, endMatcher.start()).trim() : "";
   }
 
   public static Matcher matcher(int regexIndex, String input) {

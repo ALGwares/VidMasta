@@ -163,13 +163,16 @@ public class PopularSearcher extends AbstractSearcher {
     List<Video> videos = new ArrayList<Video>(videoBuffer);
     videoBuffer.clear();
     Matcher titleMatcher = Regex.matcher(122, popularVideos);
-    for (Iterator<Video> videosIt = videos.iterator(); videosIt.hasNext() || !titleMatcher.hitEnd();) {
+    boolean areTitlesDone = false;
+    for (Iterator<Video> videosIt = videos.iterator(); videosIt.hasNext() || !areTitlesDone;) {
       if (videosIt.hasNext()) {
         videoBuffer.add(videosIt.next());
       }
-      for (int numVideos = videoBuffer.size(); videoBuffer.size() == numVideos && !titleMatcher.hitEnd();) { // The next video that wasn't found already
-        if (titleMatcher.find()) {
+      for (int numVideos = videoBuffer.size(); videoBuffer.size() == numVideos && !areTitlesDone;) { // The next video that wasn't found already
+        if (Regex.find(titleMatcher)) {
           addVideo(popularVideos.substring(titleMatcher.end()));
+        } else {
+          areTitlesDone = true;
         }
       }
     }

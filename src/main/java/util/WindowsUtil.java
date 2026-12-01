@@ -100,39 +100,31 @@ public class WindowsUtil {
     return false;
   }
 
-  public static void startPeerBlock() throws Exception {
-    File peerBlock = new File(Constant.APP_DIR + Constant.PEER_BLOCK_VERSION);
-    if (!peerBlock.exists()) {
-      try {
-        IO.unzip(Constant.PROGRAM_DIR + Constant.PEER_BLOCK_VERSION + Constant.ZIP, Constant.APP_DIR);
-      } catch (Exception e) {
-        IO.fileOp(peerBlock, IO.RM_DIR);
-        throw e;
-      }
+  // VidMasta no longer comes with PeerBlock: its downloader filters IPs itself, and PeerBlock's driver can crash Windows. This removes the copies of PeerBlock
+  // that older versions extracted to the app folder, with their files and the setting that ran them as administrator, unless a PeerBlock is running (possibly
+  // the user's own one).
+  public static void removePeerBlock() {
+    File[] peerBlocks = Arrays.stream(IO.listFiles(Constant.APP_DIR)).filter(file -> file.isDirectory() && file.getName().matches(
+            "peerblock(_((xp)|(vista))(_64)?+)?+")).toArray(File[]::new);
+    if (peerBlocks.length == 0 || isProcessRunning("peerblock")) {
+      return;
     }
-    File confVersion = new File(Constant.APP_DIR, Constant.PEER_BLOCK_CONF_VERSION);
-    if (!confVersion.exists()) {
-      File conf = new File(peerBlock, "peerblock.conf");
+    for (File peerBlock : peerBlocks) {
       try {
-        String confStr = IO.read(conf);
-        int startIndex = confStr.indexOf("<Lists>"), endIndex;
-        if (startIndex != -1 && (endIndex = confStr.indexOf("</Lists>")) != -1) {
-          IO.write(conf, (new StringBuilder(confStr.substring(0, startIndex).trim())).append(Constant.NEWLINE).append("    <Lists>").append(
-                  Constant.NEWLINE).append("        <List><File>").append(Constant.APP_DIR).append(Constant.IP_FILTER).append(
-                  "</File><Type>block</Type><Description>Blocked IPs</Description><Enabled>yes</Enabled></List>").append(Constant.NEWLINE).append("    ").append(
-                  confStr.substring(endIndex)).toString());
+        String layers = "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers", program = Constant.APP_DIR + peerBlock.getName()
+                + Constant.FILE_SEPARATOR + "peerblock" + Constant.EXE;
+        if (Advapi32Util.registryValueExists(WinReg.HKEY_CURRENT_USER, layers, program)) {
+          Advapi32Util.registryDeleteValue(WinReg.HKEY_CURRENT_USER, layers, program);
         }
-        IO.fileOp(confVersion, IO.MK_FILE);
       } catch (Exception e) {
         if (Debug.DEBUG) {
           Debug.print(e);
         }
       }
+      IO.fileOp(peerBlock, IO.RM_DIR);
     }
-    String peerBlockProgram = Constant.APP_DIR + Constant.PEER_BLOCK_VERSION + Constant.FILE_SEPARATOR + Constant.PEER_BLOCK + Constant.EXE;
-    addMicrosoftRegistryEntry("Windows NT\\CurrentVersion\\AppCompatFlags\\Layers", "SZ", peerBlockProgram, "RUNASADMIN");
-    runJavaAsAdmin(Arrays.asList(Constant.PROGRAM_DIR + Constant.PEER_BLOCK + Constant.JAR, peerBlockProgram, Constant.APP_TITLE, Constant.APP_DIR
-            + Constant.PEER_BLOCK + "Running", Constant.APP_DIR + Constant.PEER_BLOCK + "Exit"));
+    Arrays.stream(IO.listFiles(Constant.APP_DIR)).filter(file -> file.isFile() && file.getName().matches("peerblock((Running)|(Exit)|(Conf[\\d\\.]++))"))
+            .forEach(file -> IO.fileOp(file, IO.RM_FILE));
   }
 
   public static boolean closeWindow(String className, String windowName) {

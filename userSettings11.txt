@@ -79,3 +79,7 @@ null
 0.6893004115226338
 true
 true
+null
+false
+0
+0

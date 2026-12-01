@@ -31,13 +31,11 @@ import com.biglybt.plugin.magnet.MagnetPlugin;
 import com.biglybt.plugin.magnet.MagnetPluginProgressListener;
 import debug.Debug;
 import java.awt.EventQueue;
-import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileFilter;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.lang.management.ThreadInfo;
 import java.lang.management.ThreadMXBean;
 import java.lang.reflect.Field;
@@ -47,6 +45,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -77,6 +76,7 @@ import util.AbstractWorker;
 import util.Connection;
 import util.Constant;
 import util.IO;
+import util.NetworkAdapters;
 import util.Regex;
 import util.ThreadUtil;
 import util.ThrowableUtil;
@@ -96,7 +96,12 @@ public class Magnet extends Thread {
   private final AtomicBoolean isDoneDownloading = new AtomicBoolean(), isDoneSaving = new AtomicBoolean();
   private static final ConcurrentMap<String, Thread> downloaders = new ConcurrentHashMap<String, Thread>(16);
   private static volatile Worker azureusStarter;
-  private static Thread ipFilterInitializer;
+  private static IpFilterInitializer ipFilterInitializer;
+  private static final Object networkAdapterLock = new Object();
+  private static final String LOOPBACK_ADDRESS = "127.0.0.1";
+  private static volatile GuiListener networkSettingsListener;
+  private static Thread networkAdapterMonitor;
+  private static Boolean wasNetworkAdapterConnected;
 
   public Magnet(String magnetLink) {
     this.magnetLink = magnetLink;
@@ -610,13 +615,15 @@ public class Magnet extends Thread {
           ds = new DatagramSocket(port);
           ds.setReuseAddress(true);
           if (port != originalPort && !guiListener.canRandomizePort()) {
-            guiListener.msg(Str.str("portChanged", port, originalPort), Constant.WARN_MSG);
+            String msg = Str.str("portChanged", port, originalPort);
+            showWithoutWaiting(() -> guiListener.msg(msg, Constant.WARN_MSG));
           }
           break;
         } catch (IOException e) {
           if (i == j) {
             guiListener.setPort(port = originalPort);
-            guiListener.error(new IOException(Str.str("portError", port) + ' ' + ThrowableUtil.toString(e)));
+            IOException error = new IOException(Str.str("portError", port) + ' ' + ThrowableUtil.toString(e));
+            showWithoutWaiting(() -> guiListener.error(error));
             break;
           }
         } finally {
@@ -624,6 +631,7 @@ public class Magnet extends Thread {
         }
       }
       setPorts(port);
+      setNetworkSettings(guiListener);
 
       core = CoreFactory.create();
 
@@ -646,6 +654,12 @@ public class Magnet extends Thread {
         if (Debug.DEBUG) {
           Debug.print(e);
         }
+      }
+      IpFilterInitializer initializer = ipFilterInitializer;
+      String notFullyLoadedReason;
+      if (initializer != null && !initializer.isAlive() && (notFullyLoadedReason = initializer.notFullyLoadedReason) != null) {
+        String msg = Str.str(initializer.numLoadedRanges == 0 ? "ipFilterNotLoaded" : "ipFilterNotFullyLoaded") + ' ' + notFullyLoadedReason;
+        showWithoutWaiting(() -> guiListener.msg(msg, Constant.WARN_MSG));
       }
 
       Connection.setStatusBar(Str.str("connecting4") + guiListener.getNumBlockedIpsMsg());
@@ -828,6 +842,98 @@ public class Magnet extends Thread {
     COConfigurationManager.setParameter("Listen.Port.Randomize.Enable", false);
   }
 
+  // Not on the caller's thread (the event dispatch thread): listing the network adapters, which Windows can be slow at, and BiglyBT's rebinding take a while.
+  // Once BiglyBT is starting, not only once it has started: initAzureus() reads the settings before it creates the core, so a change made in between would
+  // otherwise be lost (the speed limits until the next change).
+  public static void changeNetworkSettings(GuiListener guiListener) {
+    if (azureusStarter != null && isAzureusConfigured.get()) {
+      Worker.submit(() -> setNetworkSettings(guiListener));
+    }
+  }
+
+  // Sets the speed limits, and binds BiglyBT's connections (to peers, trackers and the DHT) to the chosen network adapter, such as a VPN's. BiglyBT binds to
+  // the adapter's addresses, which are checked every few seconds, because they change (and a VPN's adapter can disappear) when the VPN
+  // reconnects. While a required adapter isn't connected, BiglyBT binds to the loopback address, so that no connection goes through another adapter.
+  private static void setNetworkSettings(GuiListener guiListener) {
+    synchronized (networkAdapterLock) { // Also for the speed limits, so that the last change's settings are the ones that stay
+      COConfigurationManager.setParameter("Max Download Speed KBs", Math.max(guiListener.getMaxDownloadSpeed(), 0));
+      COConfigurationManager.setParameter("Max Upload Speed KBs", Math.max(guiListener.getMaxUploadSpeed(), 0));
+      networkSettingsListener = guiListener;
+      bindToNetworkAdapter();
+      if (networkAdapterMonitor == null) {
+        (networkAdapterMonitor = new Thread(() -> {
+          while (true) {
+            try {
+              Thread.sleep(5000);
+              synchronized (networkAdapterLock) {
+                bindToNetworkAdapter();
+              }
+            } catch (InterruptedException e) {
+              return;
+            } catch (Exception e) {
+              if (Debug.DEBUG) {
+                Debug.print(e);
+              }
+            }
+          }
+        }, "network adapter monitor")).setDaemon(true);
+        networkAdapterMonitor.start();
+      }
+    }
+  }
+
+  // Shows a message on another thread, because a message waits until VidMasta's window is shown (and is modal while another dialog is), and BiglyBT's start
+  // (with every download waiting for it) would wait with it, such as while VidMasta is in the system tray
+  private static void showWithoutWaiting(Runnable showMsg) {
+    Worker.submit(() -> {
+      try {
+        showMsg.run();
+      } catch (Exception e) {
+        if (Debug.DEBUG) {
+          Debug.print(e);
+        }
+      }
+    });
+  }
+
+  // When the user starts a download: if the VPN kill switch blocks downloads because the chosen network adapter isn't connected, says to connect the VPN,
+  // without waiting for an answer
+  public static void warnIfNetworkAdapterNotConnected(GuiListener guiListener) {
+    String adapter = guiListener.getNetworkAdapter();
+    if (adapter != null && guiListener.isNetworkAdapterRequired()) {
+      Worker.submit(() -> {
+        if (NetworkAdapters.addresses(adapter) == null) {
+          guiListener.timedMsg(Str.str("networkAdapterNotConnected", adapter));
+        }
+      });
+    }
+  }
+
+  private static void bindToNetworkAdapter() {
+    GuiListener guiListener = networkSettingsListener;
+    String adapter = guiListener.getNetworkAdapter(), addresses = (adapter == null ? null : NetworkAdapters.addresses(adapter));
+    boolean isRequired = adapter != null && guiListener.isNetworkAdapterRequired(), isConnected = adapter == null || addresses != null;
+    String bindIp = (addresses != null ? addresses : (isRequired ? LOOPBACK_ADDRESS : ""));
+    // Bind first, then enforce, so that BiglyBT never enforces the previous (or no) binding
+    if (!bindIp.equals(COConfigurationManager.getStringParameter("Bind IP", ""))) {
+      COConfigurationManager.setParameter("Bind IP", bindIp);
+    }
+    COConfigurationManager.setParameter("Enforce Bind IP", isRequired);
+    if (isRequired && !isConnected && !Boolean.FALSE.equals(wasNetworkAdapterConnected)) {
+      try {
+        guiListener.timedMsg(Str.str("networkAdapterNotConnected", adapter));
+      } catch (Exception e) {
+        if (Debug.DEBUG) {
+          Debug.print(e);
+        }
+      }
+    }
+    wasNetworkAdapterConnected = (isRequired ? isConnected : null); // So that turning the kill switch on while the adapter isn't connected says so too
+    if (Debug.DEBUG) {
+      Debug.println("Bind IP: '" + bindIp + "', enforce: " + isRequired);
+    }
+  }
+
   public static void localeChanged() {
     if (isAzureusConfigured.get()) {
       changeLocale();
@@ -880,65 +986,79 @@ public class Magnet extends Thread {
     return false;
   }
 
+  // Loads the IP filter into BiglyBT, merged (see IpRanges): BiglyBT keeps an object for every range it is given, and in November 2026 the ones for the IP
+  // filter's 2.48 million lines took 108 MB of the 256 MB heap that 32-bit Java 8 has by default, but 46 MB for the 0.98 million merged ranges.
   private static class IpFilterInitializer extends Thread {
+
+    volatile int numLoadedRanges;
+    volatile String notFullyLoadedReason = "not loaded"; // Null once the whole IP filter is loaded
 
     @Override
     public void run() {
       try {
-        initIpFilter();
+        notFullyLoadedReason = initIpFilter();
       } catch (Exception e) {
+        notFullyLoadedReason = ThrowableUtil.toString(e);
         if (Debug.DEBUG) {
           Debug.print(e);
         }
       } catch (OutOfMemoryError e) {
         System.gc();
+        notFullyLoadedReason = ThrowableUtil.toString(e);
         if (Debug.DEBUG) {
           Debug.print(e);
         }
       }
     }
 
-    private static void initIpFilter() throws Exception {
+    // Returns null if the whole IP filter is loaded, or else why not
+    private String initIpFilter() throws Exception {
       File ipfilter = new File(Constant.APP_DIR, Constant.IP_FILTER), ipfilterZip = new File(ipfilter.getPath() + Constant.ZIP);
       if (!ipfilter.exists() || ipfilterZip.exists() || IO.isFileTooOld(ipfilter, Long.parseLong(Str.get(794)))) {
-        Connection.saveData(Str.get(795), ipfilterZip.getPath(), DomainType.UPDATE, false);
-        IO.unzip(ipfilterZip.getPath(), Constant.APP_DIR);
-        IO.fileOp(ipfilterZip, IO.RM_FILE);
-      }
-
-      String line;
-      BufferedReader br = null;
-      Pattern ipPattern = Regex.pattern("\\d{1,3}+\\.\\d{1,3}+\\.\\d{1,3}+\\.\\d{1,3}+");
-      IpFilter ipFilter = IpFilterImpl.getInstance();
-
-      try {
-        br = new BufferedReader(new InputStreamReader(new FileInputStream(ipfilter), Constant.UTF8));
-        while ((line = br.readLine()) != null) {
-          Matcher ipMatcher = ipPattern.matcher(line);
-          while (!ipMatcher.hitEnd()) {
-            if (!ipMatcher.find()) {
-              continue;
-            }
-
-            String startIp = ipMatcher.group(), endIp = startIp;
-            int index = line.indexOf('-', ipMatcher.end());
-
-            if (index != -1) {
-              ipMatcher = ipPattern.matcher(line.substring(index + 1));
-              while (!ipMatcher.hitEnd()) {
-                if (ipMatcher.find()) {
-                  endIp = ipMatcher.group();
-                  break;
-                }
-              }
-            }
-
-            ipFilter.addRange(new IpRangeV4Impl("", startIp, endIp, true));
-            break;
+        try {
+          updateIpFilter(ipfilter, ipfilterZip);
+        } catch (Exception e) {
+          if (!ipfilter.exists()) {
+            throw e;
+          }
+          if (Debug.DEBUG) {
+            Debug.print(e); // The previous IP filter is loaded instead
           }
         }
+      }
+
+      IpRanges ipRanges = new IpRanges(ipfilter);
+      IpFilter ipFilter = IpFilterImpl.getInstance();
+      for (int i = 0; i < ipRanges.numRanges; i++) {
+        long range = ipRanges.ranges[i];
+        ipFilter.addRange(new IpRangeV4Impl("", IpRanges.start(range), IpRanges.end(range), true));
+        numLoadedRanges = i + 1;
+      }
+      if (Debug.DEBUG) {
+        Debug.println(Constant.IP_FILTER + ": " + ipRanges.numLines + " lines, " + ipRanges.numValidLines + " IP ranges, " + ipRanges.numRanges + " merged");
+      }
+      return ipRanges.numValidLines == ipRanges.numLines ? null : (ipRanges.numLines - ipRanges.numValidLines) + " of " + ipRanges.numLines + " lines of "
+              + Constant.IP_FILTER + " are not IP ranges";
+    }
+
+    // Replaces the IP filter with the newest one only once that is completely unzipped, so that a failed update keeps the previous one
+    private static void updateIpFilter(File ipfilter, File ipfilterZip) throws Exception {
+      File unzipDir = new File(Constant.TEMP_DIR, Constant.IP_FILTER + "Update");
+      try {
+        Connection.saveData(Str.get(795), ipfilterZip.getPath(), DomainType.UPDATE, false);
+        IO.fileOp(unzipDir, IO.RM_DIR);
+        if (!unzipDir.mkdirs()) {
+          throw new IOException("can't create " + unzipDir);
+        }
+        IO.unzip(ipfilterZip.getPath(), unzipDir.getPath() + Constant.FILE_SEPARATOR);
+        File newIpfilter = new File(unzipDir, Constant.IP_FILTER);
+        if (!newIpfilter.isFile()) {
+          throw new IOException("no " + Constant.IP_FILTER + " in " + Str.get(795));
+        }
+        Files.move(newIpfilter.toPath(), ipfilter.toPath(), StandardCopyOption.REPLACE_EXISTING);
       } finally {
-        IO.close(br);
+        IO.fileOp(ipfilterZip, IO.RM_FILE);
+        IO.fileOp(unzipDir, IO.RM_DIR);
       }
     }
   }

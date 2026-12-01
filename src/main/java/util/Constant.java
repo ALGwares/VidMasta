@@ -20,7 +20,6 @@ public class Constant implements IOConstant {
   public static final long MS_1HR = 3600000, MS_2DAYS = 172_800_000, MS_3DAYS = 259_200_000;
   public static final String TV_SHOW = "TV Show";
   public static final String IP_FILTER = "ipfilter.p2p";
-  public static final String PEER_BLOCK = "peerblock", PEER_BLOCK_CONF_VERSION = "peerblockConf" + APP_VERSION, PEER_BLOCK_VERSION;
   public static final String CONNECTIVITY = "connectivity";
   public static final String SEPARATOR1 = ":::", SEPARATOR2 = "~~~", SEPARATOR3 = ";;;";
   public static final String IMAGE_COL = "", ID_COL = "0", CURR_TITLE_COL = "1";
@@ -38,16 +37,16 @@ public class Constant implements IOConstant {
   public static final String TXT = ".txt", HTML = ".html", TORRENT = ".torrent";
   public static final String DOWNLOAD_LINK_INFO_PROXY_INDEX = "torrentDbProxyIndex" + TXT;
   public static final String DOWNLOAD_LINK_INFO2_MIRROR_INDEX = "torrentDb2MirrorIndex" + TXT;
-  public static final int UPDATE_FILE_VERSION = 111;
+  public static final int UPDATE_FILE_VERSION = 112;
   public static final String UPDATE_FILE = "update" + UPDATE_FILE_VERSION + TXT;
   public static final String UPDATE_BACKUP_FILE = "updateBackup" + UPDATE_FILE_VERSION + TXT;
-  public static final int SETTINGS_LEN = 81, LOCALE_SETTING_INDEX = SETTINGS_LEN - 8;
+  public static final int SETTINGS_LEN = 85, LOCALE_SETTING_INDEX = 73;
   public static final int SETTINGS_VERSION = 11;
   public static final String PROFILE = "profile" + SETTINGS_VERSION + "_";
   public static final String USER_SETTINGS = "userSettings" + SETTINGS_VERSION + TXT;
   public static final String DEFAULT_SETTINGS = "defaultSettings" + SETTINGS_VERSION + TXT;
   public static final String ANY = "ANY";
-  public static final String HQ = "HQ", DVD = "DVD", HD720 = "720 HD", HD1080 = "1080 HD";
+  public static final String HQ = "HQ", DVD = "DVD", HD720 = "720 HD", HD1080 = "1080 HD", HD1440 = "1440 HD (2K)", HD2160 = "2160 HD (4K)";
   public static final String NULL = "null";
   public static final String NO_IMAGE = "" + Character.MAX_VALUE + Character.MAX_VALUE + Character.MAX_VALUE;
   public static final String ZIP = ".zip";
@@ -85,8 +84,7 @@ public class Constant implements IOConstant {
         }
         osVersion = 0;
       }
-      PEER_BLOCK_VERSION = ((WINDOWS_XP_AND_HIGHER = osVersion > 5) ? PEER_BLOCK + '_' + (osVersion < 6 ? "xp" : "vista") + (System.getenv(
-              "ProgramFiles(X86)") == null ? "" : "_64") : null);
+      WINDOWS_XP_AND_HIGHER = osVersion > 5;
       WINDOWS_VISTA_AND_HIGHER = osVersion >= 6;
       String arch = System.getenv("PROCESSOR_ARCHITECTURE"), arch2;
       IS_64BIT_WINDOWS = (arch != null && arch.endsWith("64")) || ((arch2 = System.getenv("PROCESSOR_ARCHITEW6432")) != null && arch2.endsWith("64"));
@@ -94,7 +92,6 @@ public class Constant implements IOConstant {
       WINDOWS_XP_AND_HIGHER = false;
       WINDOWS_VISTA_AND_HIGHER = false;
       IS_64BIT_WINDOWS = false;
-      PEER_BLOCK_VERSION = null;
     }
   }
 

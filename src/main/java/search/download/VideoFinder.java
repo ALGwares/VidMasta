@@ -69,7 +69,7 @@ public class VideoFinder extends Worker {
   private final VideoStrExportListener strExportListener;
   final Video video;
   public final boolean prefetch;
-  private boolean isDownload1, play, startPeerblock = true, foreground;
+  private boolean isDownload1, play, foreground;
   private String export;
   private static volatile Worker summaryFinder, episodeFinder;
   private Collection<Torrent> torrents;
@@ -155,7 +155,6 @@ public class VideoFinder extends Worker {
       torrentFinders2.clear();
       queries2.clear();
     }
-    startPeerblock = false;
   }
 
   public void prefetch() throws Exception {
@@ -177,18 +176,9 @@ public class VideoFinder extends Worker {
     }
   }
 
-  private void startPeerBlock() {
+  private void downloadStarted() {
     if (foreground) {
       guiListener.enable(false, null, true, currContentType);
-    }
-    if (startPeerblock) {
-      try {
-        guiListener.startPeerBlock();
-      } catch (Exception e) {
-        if (Debug.DEBUG) {
-          Debug.print(e);
-        }
-      }
     }
   }
 
@@ -524,7 +514,7 @@ public class VideoFinder extends Worker {
       if ((torrent.file == null || !torrent.file.exists()) && searchState.blacklistedFileExts.length != 0) {
         torrentDownloadError(torrent);
       }
-      startPeerBlock();
+      downloadStarted();
       TitleParts titleParts = VideoSearch.getTitleParts(torrent.name, video.isTVShow);
       StreamingTorrentUtil.stream(torrent.magnetLink, titleParts.title + guiListener.invisibleSeparator() + Constant.FILE_SEPARATOR + torrent.name, true);
 
@@ -571,7 +561,7 @@ public class VideoFinder extends Worker {
         if (searchState.blacklistedFileExts.length != 0) {
           torrentDownloadError(torrent);
         }
-        startPeerBlock();
+        downloadStarted();
         try {
           browseMagnetLink(torrent);
         } catch (Exception e) {
@@ -582,7 +572,7 @@ public class VideoFinder extends Worker {
         }
       } else {
         torrentDownloadError(torrent);
-        startPeerBlock();
+        downloadStarted();
         browseMagnetLink(torrent);
       }
       return;
@@ -595,7 +585,7 @@ public class VideoFinder extends Worker {
     }
 
     if (guiListener.canDownloadWithDefaultApp()) {
-      startPeerBlock();
+      downloadStarted();
       try {
         IO.open(torrentFile);
       } catch (Exception e) {
@@ -612,7 +602,7 @@ public class VideoFinder extends Worker {
         }
       }
     } else {
-      startPeerBlock();
+      downloadStarted();
       guiListener.saveTorrent(torrentFile);
     }
   }
@@ -811,9 +801,9 @@ public class VideoFinder extends Worker {
   }
 
   private void openTrailerLink(String[] link, Runnable browseLink1, Runnable browseLink2) {
-    int player = guiListener.getTrailerPlayer();
-    if (player == 6 || !MediaPlayer.open(738, link[0], player == 5 ? 240 : (player == 4 ? 360 : (player == 3 ? 480 : (player == 2 ? 720 : (player == 1 ? 1080
-            : -1)))), Regex.htmlToPlainText(link[1]), browseLink1)) {
+    int player = guiListener.getTrailerPlayer(); // The newer qualities come last, after the web browser (6)
+    if (player == 6 || !MediaPlayer.open(738, link[0], player == 8 ? 2160 : (player == 7 ? 1440 : (player == 5 ? 240 : (player == 4 ? 360 : (player == 3
+            ? 480 : (player == 2 ? 720 : (player == 1 ? 1080 : -1)))))), Regex.htmlToPlainText(link[1]), browseLink1)) {
       browseLink2.run();
     }
   }

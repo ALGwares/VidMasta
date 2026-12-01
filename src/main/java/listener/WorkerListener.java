@@ -54,6 +54,15 @@ public interface WorkerListener {
 
   void stream(String magnetLink, String name);
 
+  // Adds a magnet link that the user gave to the playlist and plays it
+  void playMagnetLink(String magnetLink, String name);
+
+  // Adds a torrent file's files to the playlist and plays the biggest one
+  void playTorrentFile(File torrentFile);
+
+  // Applies the changed network settings (speed limits and network adapter) to downloads that are running
+  void networkSettingsChanged();
+
   void reloadGroup(PlaylistItem playlistItem);
 
   FormattedNum playlistItemSize(long size);

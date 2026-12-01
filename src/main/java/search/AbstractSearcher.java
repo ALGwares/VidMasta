@@ -288,9 +288,10 @@ public abstract class AbstractSearcher extends Worker {
       if (isCancelled()) {
         return;
       }
-      if (titleMatcher.find()) {
-        addVideo(currSourceCode.substring(titleMatcher.end()));
+      if (!Regex.find(titleMatcher)) {
+        break;
       }
+      addVideo(currSourceCode.substring(titleMatcher.end()));
     }
 
     checkVideoes(urls.values());

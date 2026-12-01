@@ -34,8 +34,6 @@ public interface GuiListener {
 
   void browserNotification(DomainType domainType);
 
-  void startPeerBlock();
-
   void saveTorrent(File torrentFile) throws Exception;
 
   void saveSubtitle(String saveFileName, File subtitleFile) throws Exception;
@@ -188,6 +186,26 @@ public interface GuiListener {
   void setPort(int port);
 
   int getPort();
+
+  // The display name of the network adapter that downloads use, such as a VPN's, or null for any
+  default String getNetworkAdapter() {
+    return null;
+  }
+
+  // Whether downloads stop while that network adapter isn't connected
+  default boolean isNetworkAdapterRequired() {
+    return false;
+  }
+
+  // In KB/s, or 0 for no limit
+  default int getMaxDownloadSpeed() {
+    return 0;
+  }
+
+  // In KB/s, or 0 for no limit
+  default int getMaxUploadSpeed() {
+    return 0;
+  }
 
   String wideSpace();
 

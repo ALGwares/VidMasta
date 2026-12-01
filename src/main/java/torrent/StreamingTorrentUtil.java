@@ -18,7 +18,9 @@ import com.biglybt.core.util.TimeFormatter;
 import com.biglybt.core.util.TorrentUtils;
 import debug.Debug;
 import java.io.File;
+import java.io.IOException;
 import java.lang.reflect.Field;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -38,6 +40,7 @@ import listener.PlaylistItem;
 import listener.Video;
 import listener.WorkerListener;
 import org.apache.commons.codec.binary.Base64;
+import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.mutable.MutableLong;
 import str.Str;
@@ -57,6 +60,7 @@ public class StreamingTorrentUtil {
   private static final Object lock = new Object(), lock2 = new Object(), lock3 = new Object();
   private static final int _40_5KB = 41472, _270KB = 276480, _540KB = 552960, _5MB = 5242880, _200MB = 209715200, _1000MB = 1048576000;
   private static final int _30DAYS_IN_SECS = 2592000;
+  private static final long MAX_TORRENT_FILE_SIZE = 52_428_800;
   private static volatile PlaylistTorrentItem currPlaylistItem;
   private static File currSaveDir;
   private static Collection<File> currExcludedFiles;
@@ -272,6 +276,48 @@ public class StreamingTorrentUtil {
         }
       }
     }).execute();
+  }
+
+  // Reads a torrent file right away, while it's still there (a program that it's dragged from, such as an archive manager, can delete it as soon as the drop
+  // is done), and returns what adds its files to the playlist and plays the biggest one. The playlist uses a copy of the torrent file, so the file can be moved
+  // afterwards. Control characters (which a file name can have on Linux) are taken out of the name, because line breaks would break the saved playlist.
+  public static Runnable torrentFileStreamer(File torrentFile) {
+    String name = Regex.replaceAll(Regex.replaceFirst(torrentFile.getName(), "(?i)\\.torrent\\z", ""), "\\p{Cntrl}", " ");
+    byte[] torrentBytes;
+    try {
+      if (torrentFile.length() > MAX_TORRENT_FILE_SIZE) {
+        throw new IOException(torrentFile + " is too big for a torrent file");
+      }
+      torrentBytes = Files.readAllBytes(torrentFile.toPath());
+    } catch (Exception e) {
+      if (Debug.DEBUG) {
+        Debug.print(e);
+      }
+      return () -> {
+        playlistError(e, "playingProblem", name);
+        guiListener.refreshPlaylistControls();
+      };
+    }
+    return () -> streamTorrentFile(torrentBytes, name);
+  }
+
+  private static void streamTorrentFile(byte[] torrentBytes, String name) {
+    startPlayer();
+    try {
+      IO.fileOp(Constant.TORRENTS_DIR, IO.MK_DIR);
+      File torrent = new File(Constant.TORRENTS_DIR + DigestUtils.sha1Hex(torrentBytes) + Constant.TORRENT);
+      if (!torrent.exists()) {
+        IO.write(torrent, torrentBytes);
+      }
+      stream(torrent, name, -1, -1, true);
+    } catch (Exception e) {
+      if (Debug.DEBUG) {
+        Debug.print(e);
+      }
+      playlistError(e, "playingProblem", name);
+    } finally {
+      guiListener.refreshPlaylistControls();
+    }
   }
 
   public static Worker torrentReloader(final PlaylistItem playlistItem) {

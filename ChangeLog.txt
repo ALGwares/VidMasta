@@ -1,6 +1,22 @@
 VIDMASTA CHANGELOG
 ------------------
 
+2026.11.30   | VidMasta 31.3
+
+CHANGE: CORE | Reduced memory use and loading time of IP filtering, and added a warning when IP filtering cannot be fully loaded
+CHANGE: CORE | Improved security by no longer opening a network port that other computers can reach to prevent running more than one VidMasta
+CHANGE: CORE | Fixed rare freezing of searches
+CHANGE: CORE | Fixed downloads waiting for messages to be seen while VidMasta is minimized to the system tray
+CHANGE: CORE | Fixed starting VidMasta while it is still closing
+CHANGE: CORE | Removed PeerBlock
+CHANGE: UI   | Added 1440 HD (2K) and 2160 HD (4K) download and trailer qualities, and removed the "Best Quality" trailer quality
+CHANGE: UI   | Added a network adapter setting for downloads, such as for a VPN, with a kill switch that blocks downloads while it isn't connected
+CHANGE: UI   | Added download and upload speed limits
+CHANGE: UI   | Added playing download links from elsewhere by dragging or pasting them onto the playlist (see FAQ)
+
+
+
+
 2026.11.27   | VidMasta 31.2
 
 CHANGE: CORE | Fixed download stalls that can delay playlist items and prevent proper closing of application

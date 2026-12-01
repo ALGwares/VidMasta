@@ -10,8 +10,11 @@ import java.awt.Component;
 import java.awt.Container;
 import java.awt.Cursor;
 import java.awt.Dimension;
+import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.Frame;
+import java.awt.GridBagConstraints;
+import java.awt.GridBagLayout;
 import java.awt.GridLayout;
 import java.awt.Image;
 import java.awt.Insets;
@@ -22,6 +25,12 @@ import java.awt.Toolkit;
 import java.awt.TrayIcon;
 import java.awt.TrayIcon.MessageType;
 import java.awt.Window;
+import java.awt.datatransfer.DataFlavor;
+import java.awt.datatransfer.Transferable;
+import java.awt.dnd.DnDConstants;
+import java.awt.dnd.DropTarget;
+import java.awt.dnd.DropTargetAdapter;
+import java.awt.dnd.DropTargetDropEvent;
 import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
 import java.awt.event.ComponentAdapter;
@@ -38,6 +47,7 @@ import java.awt.event.WindowEvent;
 import java.awt.image.RenderedImage;
 import java.io.File;
 import java.text.NumberFormat;
+import java.text.ParseException;
 import java.util.AbstractMap.SimpleImmutableEntry;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -47,6 +57,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -106,6 +117,7 @@ import javax.swing.JProgressBar;
 import javax.swing.JRadioButtonMenuItem;
 import javax.swing.JScrollBar;
 import javax.swing.JScrollPane;
+import javax.swing.JSpinner;
 import javax.swing.JSplitPane;
 import javax.swing.JTable;
 import javax.swing.JTable.PrintMode;
@@ -123,6 +135,7 @@ import javax.swing.MenuSelectionManager;
 import javax.swing.RootPaneContainer;
 import javax.swing.RowFilter;
 import javax.swing.ScrollPaneConstants;
+import javax.swing.SpinnerNumberModel;
 import javax.swing.SwingConstants;
 import javax.swing.TransferHandler;
 import javax.swing.UIManager;
@@ -161,9 +174,10 @@ import util.Connection;
 import util.ConnectionException;
 import util.Constant;
 import util.IO;
+import util.MagnetLink;
+import util.NetworkAdapters;
 import util.Regex;
 import util.ThrowableUtil;
-import util.WindowsUtil;
 import util.Worker;
 
 public class GUI extends JFrame implements GuiListener {
@@ -206,14 +220,19 @@ public class GUI extends JFrame implements GuiListener {
   private Thread posterCacher;
   private JTextComponent startDateTextComponent, endDateTextComponent;
   private TrayIcon trayIcon;
-  boolean usePeerBlock;
   private volatile Worker timedMsgThread;
   final Object timedMsgLock = new Object();
   private final FindControl findControl, playlistFindControl;
   JDialog dummyDialog = new JDialog();
-  JMenuItem dummyMenuItem = new JMenuItem(), peerBlockMenuItem, playDefaultAppMenuItem;
+  JMenuItem dummyMenuItem = new JMenuItem(), playDefaultAppMenuItem;
   JComboBox dummyComboBox = new JComboBox();
-  ButtonGroup trailerPlayerButtonGroup2;
+  JRadioButtonMenuItem download1440HDRadioButtonMenuItem, download2160HDRadioButtonMenuItem, trailerMediaPlayer1440RadioButtonMenuItem,
+          trailerMediaPlayer2160RadioButtonMenuItem;
+  JMenuItem speedLimitsMenuItem, networkAdapterMenuItem;
+  private static final int MAX_SPEED = 999_999;
+  private volatile String networkAdapter;
+  private volatile boolean isNetworkAdapterRequired;
+  private volatile int maxDownloadSpeed, maxUploadSpeed;
 
   public GUI(WorkerListener workerListener) throws Exception {
     this.workerListener = workerListener;
@@ -481,11 +500,14 @@ public class GUI extends JFrame implements GuiListener {
     (findControl = new FindControl(findTextField)).addDataSource(resultsSyncTable.tableModel, currTitleCol);
     (playlistFindControl = new FindControl(playlistFindTextField)).addDataSource(playlistSyncTable.tableModel, playlistNameCol);
 
-    UI.add(trailerPlayerButtonGroup, trailerMediaPlayerRadioButtonMenuItem, trailerMediaPlayer1080RadioButtonMenuItem,
-            trailerMediaPlayer720RadioButtonMenuItem, trailerMediaPlayer480RadioButtonMenuItem, trailerMediaPlayer360RadioButtonMenuItem,
-            trailerMediaPlayer240RadioButtonMenuItem, trailerWebBrowserPlayerRadioButtonMenuItem);
+    initMenuItems();
+    initPlaylistDropAndPaste();
+    UI.add(trailerPlayerButtonGroup, trailerMediaPlayer1080RadioButtonMenuItem, trailerMediaPlayer720RadioButtonMenuItem, trailerMediaPlayer480RadioButtonMenuItem, trailerMediaPlayer360RadioButtonMenuItem,
+            trailerMediaPlayer240RadioButtonMenuItem, trailerWebBrowserPlayerRadioButtonMenuItem, trailerMediaPlayer1440RadioButtonMenuItem,
+            trailerMediaPlayer2160RadioButtonMenuItem);
     UI.add(downloadQualityButtonGroup, downloadAnyQualityRadioButtonMenuItem, downloadHighQualityRadioButtonMenuItem, downloadDVDQualityRadioButtonMenuItem,
-            download720HDQualityRadioButtonMenuItem, download1080HDRadioButtonMenuItem);
+            download720HDQualityRadioButtonMenuItem, download1080HDRadioButtonMenuItem, download1440HDRadioButtonMenuItem,
+            download2160HDRadioButtonMenuItem);
     UI.add(downloaderButtonGroup, playlistDownloaderRadioButtonMenuItem, playlistDownloaderRadioButtonMenuItem /* Backward compatibility */,
             playlistDownloaderRadioButtonMenuItem /* Backward compatibility */, defaultApplicationDownloaderRadioButtonMenuItem,
             noDownloaderRadioButtonMenuItem);
@@ -584,19 +606,12 @@ public class GUI extends JFrame implements GuiListener {
     }
 
     if (Constant.WINDOWS_XP_AND_HIGHER) {
-      peerBlockMenuItem = peerBlockNotificationCheckBoxMenuItem;
       playDefaultAppMenuItem = playlistPlayWithDefaultAppCheckBoxMenuItem;
-      trailerPlayerButtonGroup2 = trailerPlayerButtonGroup;
     } else {
-      peerBlockMenuItem = new JMenuItem();
-      peerBlockNotificationCheckBoxMenuItem.setSelected(false);
-      usePeerBlock = false;
       playDefaultAppMenuItem = new JMenuItem();
       playlistPlayWithDefaultAppCheckBoxMenuItem.setSelected(true);
-      trailerPlayerButtonGroup2 = new ButtonGroup();
-      UI.select(trailerPlayerButtonGroup, 6);
-      for (JComponent component : new JComponent[]{peerBlockNotificationCheckBoxMenuItem, playlistPlayWithDefaultAppCheckBoxMenuItem, searchMenuSeparator8,
-        trailerPlayerMenu}) {
+      trailerWebBrowserPlayerRadioButtonMenuItem.setSelected(true);
+      for (JComponent component : new JComponent[]{playlistPlayWithDefaultAppCheckBoxMenuItem, searchMenuSeparator8, trailerPlayerMenu}) {
         component.setEnabled(false);
         component.setVisible(false);
       }
@@ -709,7 +724,6 @@ public class GUI extends JFrame implements GuiListener {
   }
 
   @SuppressWarnings("unchecked")
-  // <editor-fold defaultstate="collapsed" desc="Generated Code">//GEN-BEGIN:initComponents
   private void initComponents() {
 
     faqFrame = new JFrame() {
@@ -1031,7 +1045,6 @@ public class GUI extends JFrame implements GuiListener {
     emailWithDefaultAppCheckBoxMenuItem = UI.newJCheckBoxMenuItem();
     searchMenuSeparator8 = new Separator();
     trailerPlayerMenu = new JMenu();
-    trailerMediaPlayerRadioButtonMenuItem = UI.newJRadioButtonMenuItem();
     trailerMediaPlayer1080RadioButtonMenuItem = UI.newJRadioButtonMenuItem();
     trailerMediaPlayer720RadioButtonMenuItem = UI.newJRadioButtonMenuItem();
     trailerMediaPlayer480RadioButtonMenuItem = UI.newJRadioButtonMenuItem();
@@ -1058,7 +1071,6 @@ public class GUI extends JFrame implements GuiListener {
     fileExtensionsMenuItem = new JMenuItem();
     downloadMenuSeparator3 = new Separator();
     safetyCheckBoxMenuItem = UI.newJCheckBoxMenuItem();
-    peerBlockNotificationCheckBoxMenuItem = UI.newJCheckBoxMenuItem();
     downloadMenuSeparator4 = new Separator();
     portMenuItem = new JMenuItem();
     downloadMenuSeparator5 = new Separator();
@@ -2423,7 +2435,7 @@ public class GUI extends JFrame implements GuiListener {
 
     tvSubtitleFormatLabel.setText(bundle.getString("GUI.tvSubtitleFormatLabel.text")); // NOI18N
 
-    String[] subtitleFormats = {Str.str("any"), Constant.HQ, Constant.DVD, Constant.HD720, Constant.HD1080};
+    String[] subtitleFormats = {Str.str("any"), Constant.HQ, Constant.DVD, Constant.HD720, Constant.HD1080, Constant.HD1440, Constant.HD2160};
     UI.init(tvSubtitleFormatComboBox, subtitleFormats);
     tvSubtitleFormatComboBox.addActionListener(new ActionListener() {
       public void actionPerformed(ActionEvent evt) {
@@ -3708,15 +3720,6 @@ public class GUI extends JFrame implements GuiListener {
 
     trailerPlayerMenu.setText(bundle.getString("GUI.trailerPlayerMenu.text")); // NOI18N
 
-    trailerMediaPlayerRadioButtonMenuItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_Q, InputEvent.CTRL_DOWN_MASK));
-    trailerMediaPlayerRadioButtonMenuItem.setText(bundle.getString("GUI.trailerMediaPlayerRadioButtonMenuItem.text")); // NOI18N
-    trailerMediaPlayerRadioButtonMenuItem.addActionListener(new ActionListener() {
-      public void actionPerformed(ActionEvent evt) {
-        trailerPlayerRadioButtonMenuItemActionPerformed(evt);
-      }
-    });
-    trailerPlayerMenu.add(trailerMediaPlayerRadioButtonMenuItem);
-
     trailerMediaPlayer1080RadioButtonMenuItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_U, InputEvent.CTRL_DOWN_MASK));
     trailerMediaPlayer1080RadioButtonMenuItem.setText(bundle.getString("GUI.trailerMediaPlayer1080RadioButtonMenuItem.text")); // NOI18N
     trailerMediaPlayer1080RadioButtonMenuItem.addActionListener(new ActionListener() {
@@ -3895,9 +3898,6 @@ public class GUI extends JFrame implements GuiListener {
     safetyCheckBoxMenuItem.setToolTipText(bundle.getString("GUI.safetyCheckBoxMenuItem.toolTipText")); // NOI18N
     downloadMenu.add(safetyCheckBoxMenuItem);
 
-    peerBlockNotificationCheckBoxMenuItem.setSelected(true);
-    peerBlockNotificationCheckBoxMenuItem.setText(bundle.getString("GUI.peerBlockNotificationCheckBoxMenuItem.text")); // NOI18N
-    downloadMenu.add(peerBlockNotificationCheckBoxMenuItem);
     downloadMenu.add(downloadMenuSeparator4);
 
     portMenuItem.setText(bundle.getString("GUI.portMenuItem.text")); // NOI18N
@@ -4057,7 +4057,7 @@ public class GUI extends JFrame implements GuiListener {
 
     setSize(new Dimension(1160, 773));
     setLocationRelativeTo(null);
-  }// </editor-fold>//GEN-END:initComponents
+  }
 
   public void saveUserSettings() {
     try {
@@ -4169,7 +4169,7 @@ public class GUI extends JFrame implements GuiListener {
     }
   }
 
-    void searchButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_searchButtonActionPerformed
+    void searchButtonActionPerformed(ActionEvent evt) {
       if (UI.stop(searchButton, new Runnable() {
         @Override
         public void run() {
@@ -4191,29 +4191,29 @@ public class GUI extends JFrame implements GuiListener {
 
       isRegularSearcher = true;
       workerListener.regularSearchStarted(numResultsPerSearch, isTVShow, startDate, endDate, title, genres, languages, countries, minRating);
-    }//GEN-LAST:event_searchButtonActionPerformed
+    }
 
-    void loadMoreResultsButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_loadMoreResultsButtonActionPerformed
+    void loadMoreResultsButtonActionPerformed(ActionEvent evt) {
       workerListener.loadMoreSearchResults(isRegularSearcher);
-    }//GEN-LAST:event_loadMoreResultsButtonActionPerformed
+    }
 
-    void faqMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_faqMenuItemActionPerformed
+    void faqMenuItemActionPerformed(ActionEvent evt) {
       faqEditorPane.setSelectionStart(0);
       faqEditorPane.setSelectionEnd(0);
       UI.show((Window) faqFrame);
-    }//GEN-LAST:event_faqMenuItemActionPerformed
+    }
 
-    void aboutMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_aboutMenuItemActionPerformed
+    void aboutMenuItemActionPerformed(ActionEvent evt) {
       aboutEditorPane.setSelectionStart(0);
       aboutEditorPane.setSelectionEnd(0);
       UI.show(aboutDialog);
-    }//GEN-LAST:event_aboutMenuItemActionPerformed
+    }
 
-    void exitMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_exitMenuItemActionPerformed
+    void exitMenuItemActionPerformed(ActionEvent evt) {
       System.exit(0);
-    }//GEN-LAST:event_exitMenuItemActionPerformed
+    }
 
-    void printMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_printMenuItemActionPerformed
+    void printMenuItemActionPerformed(ActionEvent evt) {
       if (resultsSyncTable.getRowCount() == 0) {
         showMsg(Str.str("noPrintResults"), Constant.INFO_MSG);
         return;
@@ -4241,9 +4241,9 @@ public class GUI extends JFrame implements GuiListener {
           printMenuItem.setEnabled(true);
         }
       }).execute();
-    }//GEN-LAST:event_printMenuItemActionPerformed
+    }
 
-    void cutMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_cutMenuItemActionPerformed
+    void cutMenuItemActionPerformed(ActionEvent evt) {
       JTextField textField;
       if (titleTextField.getCaret().isSelectionVisible() && titleTextField.getSelectedText() != null) {
         textField = titleTextField;
@@ -4257,9 +4257,9 @@ public class GUI extends JFrame implements GuiListener {
       if (th != null) {
         th.exportToClipboard(textField, Toolkit.getDefaultToolkit().getSystemClipboard(), TransferHandler.MOVE);
       }
-    }//GEN-LAST:event_cutMenuItemActionPerformed
+    }
 
-    void copyMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_copyMenuItemActionPerformed
+    void copyMenuItemActionPerformed(ActionEvent evt) {
       JTextField textField;
       if (titleTextField.getCaret().isSelectionVisible() && titleTextField.getSelectedText() != null) {
         textField = titleTextField;
@@ -4276,9 +4276,9 @@ public class GUI extends JFrame implements GuiListener {
       if (th != null) {
         th.exportToClipboard(textField, Toolkit.getDefaultToolkit().getSystemClipboard(), TransferHandler.COPY);
       }
-    }//GEN-LAST:event_copyMenuItemActionPerformed
+    }
 
-    void pasteMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_pasteMenuItemActionPerformed
+    void pasteMenuItemActionPerformed(ActionEvent evt) {
       if (UI.isClipboardEmpty()) {
         return;
       }
@@ -4296,47 +4296,47 @@ public class GUI extends JFrame implements GuiListener {
       if (th != null) {
         th.importData(textField, Toolkit.getDefaultToolkit().getSystemClipboard().getContents(null));
       }
-    }//GEN-LAST:event_pasteMenuItemActionPerformed
+    }
 
-    void resetWindowMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_resetWindowMenuItemActionPerformed
+    void resetWindowMenuItemActionPerformed(ActionEvent evt) {
       Dimension dimension = new Dimension(1022, 680);
       if ((getExtendedState() & Frame.MAXIMIZED_BOTH) == Frame.MAXIMIZED_BOTH && !UI.isMaxSize(this, dimension)) {
         setExtendedState(Frame.NORMAL);
       }
       setSize(dimension);
       UI.centerOnScreen(this);
-    }//GEN-LAST:event_resetWindowMenuItemActionPerformed
+    }
 
-    void timeoutMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_timeoutMenuItemActionPerformed
+    void timeoutMenuItemActionPerformed(ActionEvent evt) {
       resultsToBackground2();
       UI.show(timeoutDialog);
-    }//GEN-LAST:event_timeoutMenuItemActionPerformed
+    }
 
-    void tvSubmitButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_tvSubmitButtonActionPerformed
+    void tvSubmitButtonActionPerformed(ActionEvent evt) {
       cancelTVSelection = false;
       tvDialog.setVisible(false);
-    }//GEN-LAST:event_tvSubmitButtonActionPerformed
+    }
 
-    void tvEpisodeComboBoxActionPerformed(ActionEvent evt) {//GEN-FIRST:event_tvEpisodeComboBoxActionPerformed
+    void tvEpisodeComboBoxActionPerformed(ActionEvent evt) {
       updateTVComboBoxes();
-    }//GEN-LAST:event_tvEpisodeComboBoxActionPerformed
+    }
 
-    void tvSeasonComboBoxActionPerformed(ActionEvent evt) {//GEN-FIRST:event_tvSeasonComboBoxActionPerformed
+    void tvSeasonComboBoxActionPerformed(ActionEvent evt) {
       updateTVComboBoxes();
-    }//GEN-LAST:event_tvSeasonComboBoxActionPerformed
+    }
 
-    void tvCancelButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_tvCancelButtonActionPerformed
+    void tvCancelButtonActionPerformed(ActionEvent evt) {
       tvDialog.setVisible(false);
-    }//GEN-LAST:event_tvCancelButtonActionPerformed
+    }
 
-    void resultsPerSearchMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_resultsPerSearchMenuItemActionPerformed
+    void resultsPerSearchMenuItemActionPerformed(ActionEvent evt) {
       resultsToBackground2();
       UI.show(resultsPerSearchDialog);
-    }//GEN-LAST:event_resultsPerSearchMenuItemActionPerformed
+    }
 
-    void genreListValueChanged(ListSelectionEvent evt) {//GEN-FIRST:event_genreListValueChanged
+    void genreListValueChanged(ListSelectionEvent evt) {
       UI.updateList(genreList);
-    }//GEN-LAST:event_genreListValueChanged
+    }
 
   public void doPopularVideosSearch(boolean isTVShow, boolean isFeed, boolean isStartUp, MenuElement menuElement) {
     if (isFeed && isStartUp && !feedCheckBoxMenuItem.isSelected()) {
@@ -4352,36 +4352,36 @@ public class GUI extends JFrame implements GuiListener {
     popularSearchMenuElement = menuElement;
   }
 
-    void downloadSizeMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_downloadSizeMenuItemActionPerformed
+    void downloadSizeMenuItemActionPerformed(ActionEvent evt) {
       resultsToBackground2();
       updateDownloadSizeComboBoxes();
       UI.show(downloadSizeDialog);
-    }//GEN-LAST:event_downloadSizeMenuItemActionPerformed
+    }
 
-    void maxDownloadSizeComboBoxActionPerformed(ActionEvent evt) {//GEN-FIRST:event_maxDownloadSizeComboBoxActionPerformed
+    void maxDownloadSizeComboBoxActionPerformed(ActionEvent evt) {
       updateDownloadSizeComboBoxes();
-    }//GEN-LAST:event_maxDownloadSizeComboBoxActionPerformed
+    }
 
-    void popularPopupMenuButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_popularPopupMenuButtonActionPerformed
+    void popularPopupMenuButtonActionPerformed(ActionEvent evt) {
       popularPopupMenu.show(searchButton, 0, searchButton.getHeight() + 1);
       if (popularSearchMenuElement != null) {
         MenuSelectionManager.defaultManager().setSelectedPath(new MenuElement[]{popularPopupMenu, popularSearchMenuElement});
       }
-    }//GEN-LAST:event_popularPopupMenuButtonActionPerformed
+    }
 
-    void fileExtensionsMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_fileExtensionsMenuItemActionPerformed
+    void fileExtensionsMenuItemActionPerformed(ActionEvent evt) {
       resultsToBackground2();
       customExtensionTextField.requestFocusInWindow();
       UI.show(extensionsDialog);
-    }//GEN-LAST:event_fileExtensionsMenuItemActionPerformed
+    }
 
-    void whitelistedToBlacklistedButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_whitelistedToBlacklistedButtonActionPerformed
+    void whitelistedToBlacklistedButtonActionPerformed(ActionEvent evt) {
       fileExtensionsButtonAction(whitelistedList, whitelistListModel, blacklistListModel);
-    }//GEN-LAST:event_whitelistedToBlacklistedButtonActionPerformed
+    }
 
-    void blacklistedToWhitelistedButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_blacklistedToWhitelistedButtonActionPerformed
+    void blacklistedToWhitelistedButtonActionPerformed(ActionEvent evt) {
       fileExtensionsButtonAction(blacklistedList, blacklistListModel, whitelistListModel);
-    }//GEN-LAST:event_blacklistedToWhitelistedButtonActionPerformed
+    }
 
   private void fileExtensionsButtonAction(JList fromList, DefaultListModel fromListModel, DefaultListModel toListModel) {
     String customExt = customExtensionTextField.getText().trim();
@@ -4411,30 +4411,30 @@ public class GUI extends JFrame implements GuiListener {
     UI.sort(toListModel);
   }
 
-    void minDownloadSizeComboBoxActionPerformed(ActionEvent evt) {//GEN-FIRST:event_minDownloadSizeComboBoxActionPerformed
+    void minDownloadSizeComboBoxActionPerformed(ActionEvent evt) {
       updateDownloadSizeComboBoxes();
-    }//GEN-LAST:event_minDownloadSizeComboBoxActionPerformed
+    }
 
-    void timeoutButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_timeoutButtonActionPerformed
+    void timeoutButtonActionPerformed(ActionEvent evt) {
       timeoutDialog.setVisible(false);
-    }//GEN-LAST:event_timeoutButtonActionPerformed
+    }
 
-    void resultsPerSearchButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_resultsPerSearchButtonActionPerformed
+    void resultsPerSearchButtonActionPerformed(ActionEvent evt) {
       resultsPerSearchDialog.setVisible(false);
-    }//GEN-LAST:event_resultsPerSearchButtonActionPerformed
+    }
 
-    void downloadSizeButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_downloadSizeButtonActionPerformed
+    void downloadSizeButtonActionPerformed(ActionEvent evt) {
       downloadSizeDialog.setVisible(false);
-    }//GEN-LAST:event_downloadSizeButtonActionPerformed
+    }
 
-    void extensionsButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_extensionsButtonActionPerformed
+    void extensionsButtonActionPerformed(ActionEvent evt) {
       extensionsDialog.setVisible(false);
-    }//GEN-LAST:event_extensionsButtonActionPerformed
+    }
 
-    void editProfilesMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_editProfilesMenuItemActionPerformed
+    void editProfilesMenuItemActionPerformed(ActionEvent evt) {
       resultsToBackground2();
       UI.show(profileDialog);
-    }//GEN-LAST:event_editProfilesMenuItemActionPerformed
+    }
 
   void resultsTableValueChanged(ListSelectionEvent evt) {
     if (!evt.getSource().equals(resultsSyncTable.getSelectionModel())) {
@@ -4484,9 +4484,9 @@ public class GUI extends JFrame implements GuiListener {
     refreshPlaylistControls();
   }
 
-    void updateMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_updateMenuItemActionPerformed
+    void updateMenuItemActionPerformed(ActionEvent evt) {
       workerListener.updateStarted(false);
-    }//GEN-LAST:event_updateMenuItemActionPerformed
+    }
 
   private SelectedTableRow selectedRow() {
     findControl.hide(false);
@@ -4502,7 +4502,7 @@ public class GUI extends JFrame implements GuiListener {
     return cellRect;
   }
 
-    void readSummaryButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_readSummaryButtonActionPerformed
+    void readSummaryButtonActionPerformed(ActionEvent evt) {
       if (!UI.stop(readSummaryButton, new Runnable() {
         @Override
         public void run() {
@@ -4511,13 +4511,13 @@ public class GUI extends JFrame implements GuiListener {
       })) {
         readSummaryActionPerformed(selectedRow(), evt != null && evt.getSource() == hearSummaryMenuItem, null);
       }
-    }//GEN-LAST:event_readSummaryButtonActionPerformed
+    }
 
   void readSummaryActionPerformed(SelectedTableRow row, boolean read, VideoStrExportListener strExportListener) {
     workerListener.summarySearchStarted(row.val, row.video, read, strExportListener);
   }
 
-    void watchTrailerButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_watchTrailerButtonActionPerformed
+    void watchTrailerButtonActionPerformed(ActionEvent evt) {
       if (!UI.stop(watchTrailerButton, new Runnable() {
         @Override
         public void run() {
@@ -4526,7 +4526,7 @@ public class GUI extends JFrame implements GuiListener {
       })) {
         watchTrailerActionPerformed(selectedRow(), null);
       }
-    }//GEN-LAST:event_watchTrailerButtonActionPerformed
+    }
 
   private void watchTrailerActionPerformed(SelectedTableRow row, VideoStrExportListener strExportListener) {
     if (row.video.isTVShow) {
@@ -4549,7 +4549,7 @@ public class GUI extends JFrame implements GuiListener {
             strExportListener);
   }
 
-    void downloadLink1ButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_downloadLink1ButtonActionPerformed
+    void downloadLink1ButtonActionPerformed(ActionEvent evt) {
       if (!UI.stop(downloadLink1Button, new Runnable() {
         @Override
         public void run() {
@@ -4558,9 +4558,9 @@ public class GUI extends JFrame implements GuiListener {
       })) {
         downloadLinkActionPerformed(ContentType.DOWNLOAD1, selectedRow(), null);
       }
-    }//GEN-LAST:event_downloadLink1ButtonActionPerformed
+    }
 
-    void downloadLink2ButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_downloadLink2ButtonActionPerformed
+    void downloadLink2ButtonActionPerformed(ActionEvent evt) {
       if (!UI.stop(downloadLink2Button, new Runnable() {
         @Override
         public void run() {
@@ -4569,22 +4569,22 @@ public class GUI extends JFrame implements GuiListener {
       })) {
         downloadLinkActionPerformed(ContentType.DOWNLOAD2, selectedRow(), null);
       }
-    }//GEN-LAST:event_downloadLink2ButtonActionPerformed
+    }
 
-    void languageCountryMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_languageCountryMenuItemActionPerformed
+    void languageCountryMenuItemActionPerformed(ActionEvent evt) {
       resultsToBackground2();
       UI.show(languageCountryDialog);
-    }//GEN-LAST:event_languageCountryMenuItemActionPerformed
+    }
 
-    void languageListValueChanged(ListSelectionEvent evt) {//GEN-FIRST:event_languageListValueChanged
+    void languageListValueChanged(ListSelectionEvent evt) {
       UI.updateList(languageList);
-    }//GEN-LAST:event_languageListValueChanged
+    }
 
-    void countryListValueChanged(ListSelectionEvent evt) {//GEN-FIRST:event_countryListValueChanged
+    void countryListValueChanged(ListSelectionEvent evt) {
       UI.updateList(countryList);
-    }//GEN-LAST:event_countryListValueChanged
+    }
 
-    void trashCanButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_trashCanButtonActionPerformed
+    void trashCanButtonActionPerformed(ActionEvent evt) {
       Object[] whitelistValues = whitelistedList.getSelectedValues(), blacklistValues = blacklistedList.getSelectedValues();
       for (Object whitelistValue : whitelistValues) {
         whitelistListModel.removeElement(whitelistValue);
@@ -4592,41 +4592,41 @@ public class GUI extends JFrame implements GuiListener {
       for (Object blacklistValue : blacklistValues) {
         blacklistListModel.removeElement(blacklistValue);
       }
-    }//GEN-LAST:event_trashCanButtonActionPerformed
+    }
 
-    void readSummaryMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_readSummaryMenuItemActionPerformed
+    void readSummaryMenuItemActionPerformed(ActionEvent evt) {
       readSummaryButtonActionPerformed(evt);
-    }//GEN-LAST:event_readSummaryMenuItemActionPerformed
+    }
 
-    void watchTrailerMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_watchTrailerMenuItemActionPerformed
+    void watchTrailerMenuItemActionPerformed(ActionEvent evt) {
       watchTrailerButtonActionPerformed(evt);
-    }//GEN-LAST:event_watchTrailerMenuItemActionPerformed
+    }
 
-    void downloadLink1MenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_downloadLink1MenuItemActionPerformed
+    void downloadLink1MenuItemActionPerformed(ActionEvent evt) {
       downloadLink1ButtonActionPerformed(evt);
-    }//GEN-LAST:event_downloadLink1MenuItemActionPerformed
+    }
 
-    void downloadLink2MenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_downloadLink2MenuItemActionPerformed
+    void downloadLink2MenuItemActionPerformed(ActionEvent evt) {
       downloadLink2ButtonActionPerformed(evt);
-    }//GEN-LAST:event_downloadLink2MenuItemActionPerformed
+    }
 
-    void copySelectionMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_copySelectionMenuItemActionPerformed
+    void copySelectionMenuItemActionPerformed(ActionEvent evt) {
       if (resultsSyncTable.getSelectedRowCount() != 0) {
         tableCopyListener.actionPerformed(new ActionEvent(resultsSyncTable, 0, Constant.COPY));
       }
-    }//GEN-LAST:event_copySelectionMenuItemActionPerformed
+    }
 
-    void textComponentCutMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_textComponentCutMenuItemActionPerformed
+    void textComponentCutMenuItemActionPerformed(ActionEvent evt) {
       popupTextFieldTransfer(TransferHandler.MOVE);
-    }//GEN-LAST:event_textComponentCutMenuItemActionPerformed
+    }
 
-    void textComponentCopyMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_textComponentCopyMenuItemActionPerformed
+    void textComponentCopyMenuItemActionPerformed(ActionEvent evt) {
       if (popupTextComponent == summaryEditorPane) {
         htmlCopyListener.actionPerformed(new ActionEvent(summaryEditorPane, 0, Constant.COPY));
       } else {
         popupTextFieldTransfer(TransferHandler.COPY);
       }
-    }//GEN-LAST:event_textComponentCopyMenuItemActionPerformed
+    }
 
   private void popupTextFieldTransfer(int type) {
     TransferHandler th;
@@ -4636,15 +4636,15 @@ public class GUI extends JFrame implements GuiListener {
     }
   }
 
-    void textComponentPasteMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_textComponentPasteMenuItemActionPerformed
+    void textComponentPasteMenuItemActionPerformed(ActionEvent evt) {
       TransferHandler th;
       if (!UI.isClipboardEmpty() && popupTextComponent != null && popupTextComponent.getCaret().isSelectionVisible() && (th
               = popupTextComponent.getTransferHandler()) != null) {
         th.importData(popupTextComponent, Toolkit.getDefaultToolkit().getSystemClipboard().getContents(null));
       }
-    }//GEN-LAST:event_textComponentPasteMenuItemActionPerformed
+    }
 
-    void textComponentPasteSearchMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_textComponentPasteSearchMenuItemActionPerformed
+    void textComponentPasteSearchMenuItemActionPerformed(ActionEvent evt) {
       if (UI.isClipboardEmpty() || popupTextComponent == null || !popupTextComponent.getCaret().isSelectionVisible()) {
         return;
       }
@@ -4660,23 +4660,23 @@ public class GUI extends JFrame implements GuiListener {
       } else if (popupTextComponent == titleTextField || popupTextComponent == startDateTextComponent || popupTextComponent == endDateTextComponent) {
         searchButtonActionPerformed(null);
       }
-    }//GEN-LAST:event_textComponentPasteSearchMenuItemActionPerformed
+    }
 
-    void textComponentDeleteMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_textComponentDeleteMenuItemActionPerformed
+    void textComponentDeleteMenuItemActionPerformed(ActionEvent evt) {
       if (popupTextComponent != null && popupTextComponent.getCaret().isSelectionVisible() && popupTextComponent.getSelectedText() != null) {
         UI.textComponentDelete(popupTextComponent);
       }
-    }//GEN-LAST:event_textComponentDeleteMenuItemActionPerformed
+    }
 
-    void deleteMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_deleteMenuItemActionPerformed
+    void deleteMenuItemActionPerformed(ActionEvent evt) {
       if (titleTextField.getCaret().isSelectionVisible() && titleTextField.getSelectedText() != null) {
         UI.textComponentDelete(titleTextField);
       } else if (findTextField.getCaret().isSelectionVisible() && findTextField.getSelectedText() != null) {
         UI.textComponentDelete(findTextField);
       }
-    }//GEN-LAST:event_deleteMenuItemActionPerformed
+    }
 
-    void editMenuMenuSelected(MenuEvent evt) {//GEN-FIRST:event_editMenuMenuSelected
+    void editMenuMenuSelected(MenuEvent evt) {
       boolean isTextFieldTextSelected = (titleTextField.getCaret().isSelectionVisible() && titleTextField.getSelectedText() != null);
       if (isTextFieldTextSelected) {
         if (!cutMenuItem.isEnabled()) {
@@ -4717,9 +4717,9 @@ public class GUI extends JFrame implements GuiListener {
       } else if (selectAllMenuItem.isEnabled()) {
         selectAllMenuItem.setEnabled(false);
       }
-    }//GEN-LAST:event_editMenuMenuSelected
+    }
 
-    void selectAllMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_selectAllMenuItemActionPerformed
+    void selectAllMenuItemActionPerformed(ActionEvent evt) {
       if (titleTextField.getCaret().isSelectionVisible() && !titleTextField.getText().isEmpty()) {
         titleTextField.selectAll();
       } else if (findTextField.getCaret().isSelectionVisible() && !findTextField.getText().isEmpty()) {
@@ -4727,15 +4727,15 @@ public class GUI extends JFrame implements GuiListener {
       } else if (resultsSyncTable.getRowCount() != 0) {
         resultsSyncTable.selectAll();
       }
-    }//GEN-LAST:event_selectAllMenuItemActionPerformed
+    }
 
-    void textComponentSelectAllMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_textComponentSelectAllMenuItemActionPerformed
+    void textComponentSelectAllMenuItemActionPerformed(ActionEvent evt) {
       if (popupTextComponent != null && popupTextComponent.getCaret().isSelectionVisible() && !popupTextComponent.getText().isEmpty()) {
         popupTextComponent.selectAll();
       }
-    }//GEN-LAST:event_textComponentSelectAllMenuItemActionPerformed
+    }
 
-    void textComponentPopupMenuPopupMenuWillBecomeVisible(PopupMenuEvent evt) {//GEN-FIRST:event_textComponentPopupMenuPopupMenuWillBecomeVisible
+    void textComponentPopupMenuPopupMenuWillBecomeVisible(PopupMenuEvent evt) {
       boolean isEditable = popupTextComponent.isEditable(), isReadable = !(popupTextComponent instanceof JPasswordField);
       textComponentCutMenuItem.setVisible(isEditable && isReadable);
       textComponentCopyMenuItem.setVisible(isReadable);
@@ -4789,43 +4789,43 @@ public class GUI extends JFrame implements GuiListener {
       } else if (textComponentSelectAllMenuItem.isEnabled()) {
         textComponentSelectAllMenuItem.setEnabled(false);
       }
-    }//GEN-LAST:event_textComponentPopupMenuPopupMenuWillBecomeVisible
+    }
 
-    void proxyMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_proxyMenuItemActionPerformed
+    void proxyMenuItemActionPerformed(ActionEvent evt) {
       resultsToBackground2();
       UI.show(proxyDialog);
-    }//GEN-LAST:event_proxyMenuItemActionPerformed
+    }
 
-    void proxyOKButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_proxyOKButtonActionPerformed
+    void proxyOKButtonActionPerformed(ActionEvent evt) {
       proxyDialog.setVisible(false);
-    }//GEN-LAST:event_proxyOKButtonActionPerformed
+    }
 
-    void proxyDownloadButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_proxyDownloadButtonActionPerformed
+    void proxyDownloadButtonActionPerformed(ActionEvent evt) {
       workerListener.proxyListDownloadStarted();
-    }//GEN-LAST:event_proxyDownloadButtonActionPerformed
+    }
 
   private void enableProxyButtons(boolean enable) {
     UI.enable(enable, proxyExportButton, proxyImportButton, proxyDownloadButton, proxyRemoveButton, proxyAddButton);
   }
 
-    void proxyAddButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_proxyAddButtonActionPerformed
+    void proxyAddButtonActionPerformed(ActionEvent evt) {
       enableProxyButtons(false);
       UI.hide(proxyDialog);
       addProxiesTextArea.setText("");
       UI.show(addProxiesDialog);
-    }//GEN-LAST:event_proxyAddButtonActionPerformed
+    }
 
-    void addProxiesCancelButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_addProxiesCancelButtonActionPerformed
+    void addProxiesCancelButtonActionPerformed(ActionEvent evt) {
       restoreProxyDialog(true);
-    }//GEN-LAST:event_addProxiesCancelButtonActionPerformed
+    }
 
-    void addProxiesAddButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_addProxiesAddButtonActionPerformed
+    void addProxiesAddButtonActionPerformed(ActionEvent evt) {
       addProxies(addProxiesTextArea.getText(), true);
-    }//GEN-LAST:event_addProxiesAddButtonActionPerformed
+    }
 
-    void addProxiesDialogWindowClosing(WindowEvent evt) {//GEN-FIRST:event_addProxiesDialogWindowClosing
+    void addProxiesDialogWindowClosing(WindowEvent evt) {
       restoreProxyDialog(true);
-    }//GEN-LAST:event_addProxiesDialogWindowClosing
+    }
 
   private int exportProxies(String type) {
     enableProxyButtons(false);
@@ -4841,7 +4841,7 @@ public class GUI extends JFrame implements GuiListener {
     return numProxies;
   }
 
-    void proxyRemoveButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_proxyRemoveButtonActionPerformed
+    void proxyRemoveButtonActionPerformed(ActionEvent evt) {
       int numProxies = exportProxies("Remove");
       if (numProxies == 1) {
         return;
@@ -4853,7 +4853,7 @@ public class GUI extends JFrame implements GuiListener {
       }
 
       UI.show(removeProxiesDialog);
-    }//GEN-LAST:event_proxyRemoveButtonActionPerformed
+    }
 
   private void restoreProxyDialog(boolean addButtonPressed) {
     if (addButtonPressed) {
@@ -4867,7 +4867,7 @@ public class GUI extends JFrame implements GuiListener {
     UI.show(proxyDialog);
   }
 
-    void removeProxiesRemoveButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_removeProxiesRemoveButtonActionPerformed
+    void removeProxiesRemoveButtonActionPerformed(ActionEvent evt) {
       removeProxiesRemoveButton.setEnabled(false);
 
       Object[] selectedProxies = removeProxiesList.getSelectedValues();
@@ -4896,15 +4896,15 @@ public class GUI extends JFrame implements GuiListener {
       }
 
       restoreProxyDialog(false);
-    }//GEN-LAST:event_removeProxiesRemoveButtonActionPerformed
+    }
 
-    void removeProxiesCancelButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_removeProxiesCancelButtonActionPerformed
+    void removeProxiesCancelButtonActionPerformed(ActionEvent evt) {
       restoreProxyDialog(false);
-    }//GEN-LAST:event_removeProxiesCancelButtonActionPerformed
+    }
 
-    void removeProxiesDialogWindowClosing(WindowEvent evt) {//GEN-FIRST:event_removeProxiesDialogWindowClosing
+    void removeProxiesDialogWindowClosing(WindowEvent evt) {
       restoreProxyDialog(false);
-    }//GEN-LAST:event_removeProxiesDialogWindowClosing
+    }
 
   private void noAddedProxies(boolean addButtonPressed) {
     showMsg(Str.str("noProxiesAdded"), Constant.INFO_MSG);
@@ -4983,7 +4983,7 @@ public class GUI extends JFrame implements GuiListener {
     }
   }
 
-    void proxyImportButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_proxyImportButtonActionPerformed
+    void proxyImportButtonActionPerformed(ActionEvent evt) {
       enableProxyButtons(false);
       UI.hide(proxyDialog);
 
@@ -5005,9 +5005,9 @@ public class GUI extends JFrame implements GuiListener {
 
       enableProxyButtons(true);
       UI.show(proxyDialog);
-    }//GEN-LAST:event_proxyImportButtonActionPerformed
+    }
 
-    void proxyExportButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_proxyExportButtonActionPerformed
+    void proxyExportButtonActionPerformed(ActionEvent evt) {
       int numProxies = exportProxies("Export");
       if (numProxies == 1) {
         return;
@@ -5041,21 +5041,21 @@ public class GUI extends JFrame implements GuiListener {
 
       enableProxyButtons(true);
       UI.show(proxyDialog);
-    }//GEN-LAST:event_proxyExportButtonActionPerformed
+    }
 
-    void msgOKButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_msgOKButtonActionPerformed
+    void msgOKButtonActionPerformed(ActionEvent evt) {
       msgEditorPane.setText(Constant.BLANK_HTML_PAGE);
       msgDialog.setVisible(false);
-    }//GEN-LAST:event_msgOKButtonActionPerformed
+    }
 
-    void msgDialogWindowClosing(WindowEvent evt) {//GEN-FIRST:event_msgDialogWindowClosing
+    void msgDialogWindowClosing(WindowEvent evt) {
       msgEditorPane.setText(Constant.BLANK_HTML_PAGE);
-    }//GEN-LAST:event_msgDialogWindowClosing
+    }
 
-    void profileUseButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_profileUseButtonActionPerformed
+    void profileUseButtonActionPerformed(ActionEvent evt) {
       profileDialog.setVisible(false);
       loadProfile();
-    }//GEN-LAST:event_profileUseButtonActionPerformed
+    }
 
   private void loadProfile() {
     if (profileUseButton.isEnabled()) {
@@ -5076,9 +5076,9 @@ public class GUI extends JFrame implements GuiListener {
     super.setMaximizedBounds(bounds == null ? null : UI.getUsableScreenBounds(this));
   }
 
-    void profileComboBoxActionPerformed(ActionEvent evt) {//GEN-FIRST:event_profileComboBoxActionPerformed
+    void profileComboBoxActionPerformed(ActionEvent evt) {
       updateProfileGUIitems(profileComboBox.getSelectedIndex());
-    }//GEN-LAST:event_profileComboBoxActionPerformed
+    }
 
   private void updateProfileGUIitems(int profile) {
     if (profile == -1) {
@@ -5119,57 +5119,57 @@ public class GUI extends JFrame implements GuiListener {
     }
   }
 
-    void profile0MenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_profile0MenuItemActionPerformed
+    void profile0MenuItemActionPerformed(ActionEvent evt) {
       profileComboBox.setSelectedIndex(0);
       loadProfile();
-    }//GEN-LAST:event_profile0MenuItemActionPerformed
+    }
 
-    void profile1MenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_profile1MenuItemActionPerformed
+    void profile1MenuItemActionPerformed(ActionEvent evt) {
       profileComboBox.setSelectedIndex(1);
       loadProfile();
-    }//GEN-LAST:event_profile1MenuItemActionPerformed
+    }
 
-    void profile2MenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_profile2MenuItemActionPerformed
+    void profile2MenuItemActionPerformed(ActionEvent evt) {
       profileComboBox.setSelectedIndex(2);
       loadProfile();
-    }//GEN-LAST:event_profile2MenuItemActionPerformed
+    }
 
-    void profile3MenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_profile3MenuItemActionPerformed
+    void profile3MenuItemActionPerformed(ActionEvent evt) {
       profileComboBox.setSelectedIndex(3);
       loadProfile();
-    }//GEN-LAST:event_profile3MenuItemActionPerformed
+    }
 
-    void profile4MenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_profile4MenuItemActionPerformed
+    void profile4MenuItemActionPerformed(ActionEvent evt) {
       profileComboBox.setSelectedIndex(4);
       loadProfile();
-    }//GEN-LAST:event_profile4MenuItemActionPerformed
+    }
 
-    void profile5MenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_profile5MenuItemActionPerformed
+    void profile5MenuItemActionPerformed(ActionEvent evt) {
       profileComboBox.setSelectedIndex(5);
       loadProfile();
-    }//GEN-LAST:event_profile5MenuItemActionPerformed
+    }
 
-    void profile6MenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_profile6MenuItemActionPerformed
+    void profile6MenuItemActionPerformed(ActionEvent evt) {
       profileComboBox.setSelectedIndex(6);
       loadProfile();
-    }//GEN-LAST:event_profile6MenuItemActionPerformed
+    }
 
-    void profile7MenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_profile7MenuItemActionPerformed
+    void profile7MenuItemActionPerformed(ActionEvent evt) {
       profileComboBox.setSelectedIndex(7);
       loadProfile();
-    }//GEN-LAST:event_profile7MenuItemActionPerformed
+    }
 
-    void profile8MenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_profile8MenuItemActionPerformed
+    void profile8MenuItemActionPerformed(ActionEvent evt) {
       profileComboBox.setSelectedIndex(8);
       loadProfile();
-    }//GEN-LAST:event_profile8MenuItemActionPerformed
+    }
 
-    void profile9MenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_profile9MenuItemActionPerformed
+    void profile9MenuItemActionPerformed(ActionEvent evt) {
       profileComboBox.setSelectedIndex(9);
       loadProfile();
-    }//GEN-LAST:event_profile9MenuItemActionPerformed
+    }
 
-    void profileSetButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_profileSetButtonActionPerformed
+    void profileSetButtonActionPerformed(ActionEvent evt) {
       int profile = profileComboBox.getSelectedIndex();
       try {
         settings.saveSettings(Constant.APP_DIR + Constant.PROFILE + profile + Constant.TXT);
@@ -5178,9 +5178,9 @@ public class GUI extends JFrame implements GuiListener {
       } catch (Exception e) {
         showException(e);
       }
-    }//GEN-LAST:event_profileSetButtonActionPerformed
+    }
 
-    void profileMenuMenuSelected(MenuEvent evt) {//GEN-FIRST:event_profileMenuMenuSelected
+    void profileMenuMenuSelected(MenuEvent evt) {
       profile0MenuItem.setText((String) profileComboBox.getItemAt(0));
       profile1MenuItem.setText((String) profileComboBox.getItemAt(1));
       profile2MenuItem.setText((String) profileComboBox.getItemAt(2));
@@ -5191,16 +5191,16 @@ public class GUI extends JFrame implements GuiListener {
       profile7MenuItem.setText((String) profileComboBox.getItemAt(7));
       profile8MenuItem.setText((String) profileComboBox.getItemAt(8));
       profile9MenuItem.setText((String) profileComboBox.getItemAt(9));
-    }//GEN-LAST:event_profileMenuMenuSelected
+    }
 
-    void profileRenameButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_profileRenameButtonActionPerformed
+    void profileRenameButtonActionPerformed(ActionEvent evt) {
       UI.hide(profileDialog);
       profileNameChangeTextField.setText("");
       profileNameChangeTextField.requestFocusInWindow();
       UI.show(profileNameChangeDialog);
-    }//GEN-LAST:event_profileRenameButtonActionPerformed
+    }
 
-    void profileNameChangeOKButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_profileNameChangeOKButtonActionPerformed
+    void profileNameChangeOKButtonActionPerformed(ActionEvent evt) {
       String profileName = profileNameChangeTextField.getText().trim();
       if (!Regex.isMatch(profileName, "(\\p{javaLowerCase}|\\p{javaUpperCase}|\\d|-| ){1,20}+")) {
         showMsg(Str.str("profileNameFormat"), Constant.ERROR_MSG);
@@ -5218,28 +5218,28 @@ public class GUI extends JFrame implements GuiListener {
       preferences.put("GUI.profile" + profile + "MenuItem.text", profileName);
 
       profileNameChangeDialogWindowClosing(null);
-    }//GEN-LAST:event_profileNameChangeOKButtonActionPerformed
+    }
 
-    void profileNameChangeCancelButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_profileNameChangeCancelButtonActionPerformed
+    void profileNameChangeCancelButtonActionPerformed(ActionEvent evt) {
       profileNameChangeDialogWindowClosing(null);
-    }//GEN-LAST:event_profileNameChangeCancelButtonActionPerformed
+    }
 
-    void profileNameChangeDialogWindowClosing(WindowEvent evt) {//GEN-FIRST:event_profileNameChangeDialogWindowClosing
+    void profileNameChangeDialogWindowClosing(WindowEvent evt) {
       UI.hide(profileNameChangeDialog);
       UI.show(profileDialog);
-    }//GEN-LAST:event_profileNameChangeDialogWindowClosing
+    }
 
-    void profileClearButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_profileClearButtonActionPerformed
+    void profileClearButtonActionPerformed(ActionEvent evt) {
       int profile = profileComboBox.getSelectedIndex();
       IO.fileOp(Constant.APP_DIR + Constant.PROFILE + profile + Constant.TXT, IO.RM_FILE);
       updateProfileGUIitems(profile);
-    }//GEN-LAST:event_profileClearButtonActionPerformed
+    }
 
-    void profileOKButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_profileOKButtonActionPerformed
+    void profileOKButtonActionPerformed(ActionEvent evt) {
       profileDialog.setVisible(false);
-    }//GEN-LAST:event_profileOKButtonActionPerformed
+    }
 
-    void connectionIssueButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_connectionIssueButtonActionPerformed
+    void connectionIssueButtonActionPerformed(ActionEvent evt) {
       connectionIssueButton.setIcon(null);
       connectionIssueButton.setPreferredSize(new Dimension(0, 0));
       connectionIssueButton.setEnabled(false);
@@ -5248,11 +5248,11 @@ public class GUI extends JFrame implements GuiListener {
       } else {
         UI.show(msgDialog);
       }
-    }//GEN-LAST:event_connectionIssueButtonActionPerformed
+    }
 
-    void findSubtitleMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_findSubtitleMenuItemActionPerformed
+    void findSubtitleMenuItemActionPerformed(ActionEvent evt) {
       findSubtitleActionPerformed(selectedRow(), null);
-    }//GEN-LAST:event_findSubtitleMenuItemActionPerformed
+    }
 
   void findSubtitleActionPerformed(SelectedTableRow row, VideoStrExportListener strExportListener) {
     subtitleVideo = new Video(row.video.id, Regex.clean(row.video.title), row.video.year, row.video.isTVShow, row.video.isTVShowAndMovie);
@@ -5289,21 +5289,21 @@ public class GUI extends JFrame implements GuiListener {
     }
   }
 
-    private void resultsTableMouseClicked(MouseEvent evt) {//GEN-FIRST:event_resultsTableMouseClicked
+    private void resultsTableMouseClicked(MouseEvent evt) {
       if (evt.getClickCount() == 2 && resultsSyncTable.getSelectedRows().length == 1) {
         workerListener.summarySearchStopped();
         readSummaryActionPerformed(selectedRow(), false, null);
       }
-    }//GEN-LAST:event_resultsTableMouseClicked
+    }
 
-    private void portMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_portMenuItemActionPerformed
+    private void portMenuItemActionPerformed(ActionEvent evt) {
       resultsToBackground2();
       UI.show(portDialog);
-    }//GEN-LAST:event_portMenuItemActionPerformed
+    }
 
-    private void portOkButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_portOkButtonActionPerformed
+    private void portOkButtonActionPerformed(ActionEvent evt) {
       portDialog.setVisible(false);
-    }//GEN-LAST:event_portOkButtonActionPerformed
+    }
 
   private void startSubtitleSearch(JComboBox format, JComboBox language, JComboBox season, JComboBox episode, boolean firstMatch) {
     subtitleVideo.season = (season == null ? "" : (String) season.getSelectedItem());
@@ -5312,7 +5312,7 @@ public class GUI extends JFrame implements GuiListener {
             isSubtitleMatch1 = firstMatch, subtitleStrExportListener);
   }
 
-    private void tvSubtitleDownloadMatch1ButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_tvSubtitleDownloadMatch1ButtonActionPerformed
+    private void tvSubtitleDownloadMatch1ButtonActionPerformed(ActionEvent evt) {
       if (!UI.stop(tvSubtitleDownloadMatch1Button, new Runnable() {
         @Override
         public void run() {
@@ -5321,9 +5321,9 @@ public class GUI extends JFrame implements GuiListener {
       })) {
         startSubtitleSearch(tvSubtitleFormatComboBox, tvSubtitleLanguageComboBox, tvSubtitleSeasonComboBox, tvSubtitleEpisodeComboBox, true);
       }
-    }//GEN-LAST:event_tvSubtitleDownloadMatch1ButtonActionPerformed
+    }
 
-    private void movieSubtitleDownloadMatch1ButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_movieSubtitleDownloadMatch1ButtonActionPerformed
+    private void movieSubtitleDownloadMatch1ButtonActionPerformed(ActionEvent evt) {
       if (!UI.stop(movieSubtitleDownloadMatch1Button, new Runnable() {
         @Override
         public void run() {
@@ -5332,9 +5332,9 @@ public class GUI extends JFrame implements GuiListener {
       })) {
         startSubtitleSearch(movieSubtitleFormatComboBox, movieSubtitleLanguageComboBox, null, null, true);
       }
-    }//GEN-LAST:event_movieSubtitleDownloadMatch1ButtonActionPerformed
+    }
 
-    private void findMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_findMenuItemActionPerformed
+    private void findMenuItemActionPerformed(ActionEvent evt) {
       for (Component component : new Component[]{playlistTable, playlistPlayButton, playlistFindTextField, playlistOpenButton, playlistMoveUpButton,
         playlistMoveDownButton, playlistRemoveButton, playlistReloadGroupButton, playlistBanGroupButton}) {
         if (component.isFocusOwner()) {
@@ -5343,37 +5343,37 @@ public class GUI extends JFrame implements GuiListener {
         }
       }
       findControl.show();
-    }//GEN-LAST:event_findMenuItemActionPerformed
+    }
 
-    private void findTextFieldKeyPressed(KeyEvent evt) {//GEN-FIRST:event_findTextFieldKeyPressed
+    private void findTextFieldKeyPressed(KeyEvent evt) {
       findControl.find(evt, new Runnable() {
         @Override
         public void run() {
           readSummaryButtonActionPerformed(null);
         }
       }, resultsSyncTable);
-    }//GEN-LAST:event_findTextFieldKeyPressed
+    }
 
-    private void resultsTableKeyPressed(KeyEvent evt) {//GEN-FIRST:event_resultsTableKeyPressed
+    private void resultsTableKeyPressed(KeyEvent evt) {
       if (evt.getKeyCode() == KeyEvent.VK_ENTER && resultsSyncTable.getSelectedRows().length == 1) {
         workerListener.summarySearchStopped();
         readSummaryActionPerformed(selectedRow(), false, null);
       }
-    }//GEN-LAST:event_resultsTableKeyPressed
+    }
 
-    private void authenticationUsernameTextFieldAncestorAdded(AncestorEvent evt) {//GEN-FIRST:event_authenticationUsernameTextFieldAncestorAdded
+    private void authenticationUsernameTextFieldAncestorAdded(AncestorEvent evt) {
       if (authenticationUsernameTextField.getText().isEmpty()) {
         authenticationUsernameTextField.requestFocusInWindow();
       }
-    }//GEN-LAST:event_authenticationUsernameTextFieldAncestorAdded
+    }
 
-    private void authenticationPasswordFieldAncestorAdded(AncestorEvent evt) {//GEN-FIRST:event_authenticationPasswordFieldAncestorAdded
+    private void authenticationPasswordFieldAncestorAdded(AncestorEvent evt) {
       if (!authenticationUsernameTextField.getText().isEmpty()) {
         authenticationPasswordField.requestFocusInWindow();
       }
-    }//GEN-LAST:event_authenticationPasswordFieldAncestorAdded
+    }
 
-    private void formWindowClosing(WindowEvent evt) {//GEN-FIRST:event_formWindowClosing
+    private void formWindowClosing(WindowEvent evt) {
       setVisible(false);
       if (trayIcon != null && UI.trayIcon(this) == null && isPlaylistActive()) {
         try {
@@ -5394,16 +5394,16 @@ public class GUI extends JFrame implements GuiListener {
       } else {
         System.exit(0);
       }
-    }//GEN-LAST:event_formWindowClosing
+    }
 
-    private void textComponentPopupMenuPopupMenuWillBecomeInvisible(PopupMenuEvent evt) {//GEN-FIRST:event_textComponentPopupMenuPopupMenuWillBecomeInvisible
+    private void textComponentPopupMenuPopupMenuWillBecomeInvisible(PopupMenuEvent evt) {
       if (popupTextComponent instanceof JTextFieldDateEditor) {
         popupTextComponent.removeFocusListener((FocusListener) popupTextComponent);
         popupTextComponent.addFocusListener((FocusListener) popupTextComponent);
       }
-    }//GEN-LAST:event_textComponentPopupMenuPopupMenuWillBecomeInvisible
+    }
 
-    private void customExtensionTextFieldKeyPressed(KeyEvent evt) {//GEN-FIRST:event_customExtensionTextFieldKeyPressed
+    private void customExtensionTextFieldKeyPressed(KeyEvent evt) {
       String customExt;
       int key = evt.getKeyCode();
       if (key == KeyEvent.VK_RIGHT || key == KeyEvent.VK_KP_RIGHT) {
@@ -5416,16 +5416,16 @@ public class GUI extends JFrame implements GuiListener {
               && !evt.isAltDown() && !evt.isAltGraphDown() && !evt.isControlDown() && !evt.isMetaDown()) {
         customExtensionTextField.setText('.' + customExt);
       }
-    }//GEN-LAST:event_customExtensionTextFieldKeyPressed
+    }
 
-    private void listCutMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_listCutMenuItemActionPerformed
+    private void listCutMenuItemActionPerformed(ActionEvent evt) {
       popupListCopy();
       popupListDelete();
-    }//GEN-LAST:event_listCutMenuItemActionPerformed
+    }
 
-    private void listCopyMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_listCopyMenuItemActionPerformed
+    private void listCopyMenuItemActionPerformed(ActionEvent evt) {
       popupListCopy();
-    }//GEN-LAST:event_listCopyMenuItemActionPerformed
+    }
 
   private void popupListCopy() {
     TransferHandler th;
@@ -5444,18 +5444,18 @@ public class GUI extends JFrame implements GuiListener {
     }
   }
 
-    private void listDeleteMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_listDeleteMenuItemActionPerformed
+    private void listDeleteMenuItemActionPerformed(ActionEvent evt) {
       popupListDelete();
-    }//GEN-LAST:event_listDeleteMenuItemActionPerformed
+    }
 
-    private void listSelectAllMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_listSelectAllMenuItemActionPerformed
+    private void listSelectAllMenuItemActionPerformed(ActionEvent evt) {
       int size;
       if (popupList != null && (size = popupList.getModel().getSize()) > 0) {
         popupList.setSelectionInterval(0, size - 1);
       }
-    }//GEN-LAST:event_listSelectAllMenuItemActionPerformed
+    }
 
-    private void listPopupMenuPopupMenuWillBecomeVisible(PopupMenuEvent evt) {//GEN-FIRST:event_listPopupMenuPopupMenuWillBecomeVisible
+    private void listPopupMenuPopupMenuWillBecomeVisible(PopupMenuEvent evt) {
       if (popupList.getSelectedIndex() == -1) {
         if (listCutMenuItem.isEnabled()) {
           listCutMenuItem.setEnabled(false);
@@ -5485,25 +5485,25 @@ public class GUI extends JFrame implements GuiListener {
       } else if (listSelectAllMenuItem.isEnabled()) {
         listSelectAllMenuItem.setEnabled(false);
       }
-    }//GEN-LAST:event_listPopupMenuPopupMenuWillBecomeVisible
+    }
 
-    private void tvSubtitleFormatComboBoxActionPerformed(ActionEvent evt) {//GEN-FIRST:event_tvSubtitleFormatComboBoxActionPerformed
+    private void tvSubtitleFormatComboBoxActionPerformed(ActionEvent evt) {
       movieSubtitleFormatComboBox.setSelectedItem(tvSubtitleFormatComboBox.getSelectedItem());
-    }//GEN-LAST:event_tvSubtitleFormatComboBoxActionPerformed
+    }
 
-    private void movieSubtitleFormatComboBoxActionPerformed(ActionEvent evt) {//GEN-FIRST:event_movieSubtitleFormatComboBoxActionPerformed
+    private void movieSubtitleFormatComboBoxActionPerformed(ActionEvent evt) {
       tvSubtitleFormatComboBox.setSelectedItem(movieSubtitleFormatComboBox.getSelectedItem());
-    }//GEN-LAST:event_movieSubtitleFormatComboBoxActionPerformed
+    }
 
-    private void movieSubtitleLanguageComboBoxActionPerformed(ActionEvent evt) {//GEN-FIRST:event_movieSubtitleLanguageComboBoxActionPerformed
+    private void movieSubtitleLanguageComboBoxActionPerformed(ActionEvent evt) {
       tvSubtitleLanguageComboBox.setSelectedItem(movieSubtitleLanguageComboBox.getSelectedItem());
-    }//GEN-LAST:event_movieSubtitleLanguageComboBoxActionPerformed
+    }
 
-    private void tvSubtitleLanguageComboBoxActionPerformed(ActionEvent evt) {//GEN-FIRST:event_tvSubtitleLanguageComboBoxActionPerformed
+    private void tvSubtitleLanguageComboBoxActionPerformed(ActionEvent evt) {
       movieSubtitleLanguageComboBox.setSelectedItem(tvSubtitleLanguageComboBox.getSelectedItem());
-    }//GEN-LAST:event_tvSubtitleLanguageComboBoxActionPerformed
+    }
 
-    private void tvSubtitleDownloadMatch2ButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_tvSubtitleDownloadMatch2ButtonActionPerformed
+    private void tvSubtitleDownloadMatch2ButtonActionPerformed(ActionEvent evt) {
       if (!UI.stop(tvSubtitleDownloadMatch2Button, new Runnable() {
         @Override
         public void run() {
@@ -5512,9 +5512,9 @@ public class GUI extends JFrame implements GuiListener {
       })) {
         startSubtitleSearch(tvSubtitleFormatComboBox, tvSubtitleLanguageComboBox, tvSubtitleSeasonComboBox, tvSubtitleEpisodeComboBox, false);
       }
-    }//GEN-LAST:event_tvSubtitleDownloadMatch2ButtonActionPerformed
+    }
 
-    private void movieSubtitleDownloadMatch2ButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_movieSubtitleDownloadMatch2ButtonActionPerformed
+    private void movieSubtitleDownloadMatch2ButtonActionPerformed(ActionEvent evt) {
       if (!UI.stop(movieSubtitleDownloadMatch2Button, new Runnable() {
         @Override
         public void run() {
@@ -5523,87 +5523,87 @@ public class GUI extends JFrame implements GuiListener {
       })) {
         startSubtitleSearch(movieSubtitleFormatComboBox, movieSubtitleLanguageComboBox, null, null, false);
       }
-    }//GEN-LAST:event_movieSubtitleDownloadMatch2ButtonActionPerformed
+    }
 
-    private void whitelistedListKeyPressed(KeyEvent evt) {//GEN-FIRST:event_whitelistedListKeyPressed
+    private void whitelistedListKeyPressed(KeyEvent evt) {
       int key = evt.getKeyCode();
       if (key == KeyEvent.VK_RIGHT || key == KeyEvent.VK_KP_RIGHT) {
         whitelistedToBlacklistedButtonActionPerformed(null);
       } else if (key == KeyEvent.VK_DELETE) {
         trashCanButtonActionPerformed(null);
       }
-    }//GEN-LAST:event_whitelistedListKeyPressed
+    }
 
-    private void blacklistedListKeyPressed(KeyEvent evt) {//GEN-FIRST:event_blacklistedListKeyPressed
+    private void blacklistedListKeyPressed(KeyEvent evt) {
       int key = evt.getKeyCode();
       if (key == KeyEvent.VK_LEFT || key == KeyEvent.VK_KP_LEFT) {
         blacklistedToWhitelistedButtonActionPerformed(null);
       } else if (key == KeyEvent.VK_DELETE) {
         trashCanButtonActionPerformed(null);
       }
-    }//GEN-LAST:event_blacklistedListKeyPressed
+    }
 
-    private void hideMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_hideMenuItemActionPerformed
+    private void hideMenuItemActionPerformed(ActionEvent evt) {
       connectionIssueButtonActionPerformed(new ActionEvent(connectionIssueButton, 0, "", ActionEvent.CTRL_MASK));
-    }//GEN-LAST:event_hideMenuItemActionPerformed
+    }
 
-    private void copyFullTitleAndYearMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_copyFullTitleAndYearMenuItemActionPerformed
+    private void copyFullTitleAndYearMenuItemActionPerformed(ActionEvent evt) {
       SelectedTableRow row = selectedRow();
       readSummaryActionPerformed(row, false, row.strExportListener(false));
-    }//GEN-LAST:event_copyFullTitleAndYearMenuItemActionPerformed
+    }
 
   private void trailerLinkExportActionPerformed(boolean exportToEmail) {
     SelectedTableRow row = selectedRow();
     watchTrailerActionPerformed(row, row.strExportListener(exportToEmail));
   }
 
-    private void copyTrailerLinkMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_copyTrailerLinkMenuItemActionPerformed
+    private void copyTrailerLinkMenuItemActionPerformed(ActionEvent evt) {
       trailerLinkExportActionPerformed(false);
-    }//GEN-LAST:event_copyTrailerLinkMenuItemActionPerformed
+    }
 
-    private void emailTrailerLinkMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_emailTrailerLinkMenuItemActionPerformed
+    private void emailTrailerLinkMenuItemActionPerformed(ActionEvent evt) {
       trailerLinkExportActionPerformed(true);
-    }//GEN-LAST:event_emailTrailerLinkMenuItemActionPerformed
+    }
 
   private void summaryLinkExportActionPerformed(boolean exportToEmail) {
     SelectedTableRow row = selectedRow();
     exportSummaryLink(row, row.strExportListener(exportToEmail));
   }
-    private void copySummaryLinkMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_copySummaryLinkMenuItemActionPerformed
+    private void copySummaryLinkMenuItemActionPerformed(ActionEvent evt) {
       summaryLinkExportActionPerformed(false);
-    }//GEN-LAST:event_copySummaryLinkMenuItemActionPerformed
+    }
 
-    private void emailSummaryLinkMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_emailSummaryLinkMenuItemActionPerformed
+    private void emailSummaryLinkMenuItemActionPerformed(ActionEvent evt) {
       summaryLinkExportActionPerformed(true);
-    }//GEN-LAST:event_emailSummaryLinkMenuItemActionPerformed
+    }
 
   private void downloadLinkExportActionPerformed(ContentType downloadContentType, boolean exportToEmail) {
     SelectedTableRow row = selectedRow();
     downloadLinkActionPerformed(downloadContentType, row, row.strExportListener(exportToEmail));
   }
 
-    private void copyDownloadLink1MenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_copyDownloadLink1MenuItemActionPerformed
+    private void copyDownloadLink1MenuItemActionPerformed(ActionEvent evt) {
       downloadLinkExportActionPerformed(ContentType.DOWNLOAD1, false);
-    }//GEN-LAST:event_copyDownloadLink1MenuItemActionPerformed
+    }
 
-    private void emailDownloadLink1MenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_emailDownloadLink1MenuItemActionPerformed
+    private void emailDownloadLink1MenuItemActionPerformed(ActionEvent evt) {
       downloadLinkExportActionPerformed(ContentType.DOWNLOAD1, true);
-    }//GEN-LAST:event_emailDownloadLink1MenuItemActionPerformed
+    }
 
-    private void copyDownloadLink2MenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_copyDownloadLink2MenuItemActionPerformed
+    private void copyDownloadLink2MenuItemActionPerformed(ActionEvent evt) {
       downloadLinkExportActionPerformed(ContentType.DOWNLOAD2, false);
-    }//GEN-LAST:event_copyDownloadLink2MenuItemActionPerformed
+    }
 
-    private void emailDownloadLink2MenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_emailDownloadLink2MenuItemActionPerformed
+    private void emailDownloadLink2MenuItemActionPerformed(ActionEvent evt) {
       downloadLinkExportActionPerformed(ContentType.DOWNLOAD2, true);
-    }//GEN-LAST:event_emailDownloadLink2MenuItemActionPerformed
+    }
 
-    private void copySubtitleLinkMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_copySubtitleLinkMenuItemActionPerformed
+    private void copySubtitleLinkMenuItemActionPerformed(ActionEvent evt) {
       SelectedTableRow row = selectedRow();
       findSubtitleActionPerformed(row, row.strExportListener(false));
-    }//GEN-LAST:event_copySubtitleLinkMenuItemActionPerformed
+    }
 
-    private void emailEverythingMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_emailEverythingMenuItemActionPerformed
+    private void emailEverythingMenuItemActionPerformed(ActionEvent evt) {
       SelectedTableRow row = selectedRow();
       VideoStrExportListener strExportListener = row.strExportListener(true, true, 6);
       readSummaryActionPerformed(row, false, strExportListener);
@@ -5611,20 +5611,20 @@ public class GUI extends JFrame implements GuiListener {
       downloadLinkActionPerformed(ContentType.DOWNLOAD1, row, strExportListener);
       watchTrailerActionPerformed(row, strExportListener);
       exportSummaryLink(row, strExportListener);
-    }//GEN-LAST:event_emailEverythingMenuItemActionPerformed
+    }
 
-    private void copyPosterImageMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_copyPosterImageMenuItemActionPerformed
+    private void copyPosterImageMenuItemActionPerformed(ActionEvent evt) {
       SelectedTableRow row = selectedRow();
       exportPosterImage(row, row.strExportListener(false));
-    }//GEN-LAST:event_copyPosterImageMenuItemActionPerformed
+    }
 
-    private void removeProxiesListKeyPressed(KeyEvent evt) {//GEN-FIRST:event_removeProxiesListKeyPressed
+    private void removeProxiesListKeyPressed(KeyEvent evt) {
       if (evt.getKeyCode() == KeyEvent.VK_DELETE) {
         removeProxiesRemoveButtonActionPerformed(null);
       }
-    }//GEN-LAST:event_removeProxiesListKeyPressed
+    }
 
-    private void portDialogComponentHidden(ComponentEvent evt) {//GEN-FIRST:event_portDialogComponentHidden
+    private void portDialogComponentHidden(ComponentEvent evt) {
       String port = portTextField.getText().trim();
       portTextField.setText(port);
       int portNum;
@@ -5643,9 +5643,9 @@ public class GUI extends JFrame implements GuiListener {
       } else {
         workerListener.portChanged(portNum);
       }
-    }//GEN-LAST:event_portDialogComponentHidden
+    }
 
-    private void playlistMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_playlistMenuItemActionPerformed
+    private void playlistMenuItemActionPerformed(ActionEvent evt) {
       playlistShown.set(true);
       splitPane.setDividerLocation(splitPane.getResizeWeight());
       playlistSyncTable.requestFocusInWindow();
@@ -5657,7 +5657,7 @@ public class GUI extends JFrame implements GuiListener {
           }
         }).execute();
       }
-    }//GEN-LAST:event_playlistMenuItemActionPerformed
+    }
 
   private PlaylistItem selectedPlaylistItem() {
     synchronized (playlistSyncTable.lock) {
@@ -5686,7 +5686,7 @@ public class GUI extends JFrame implements GuiListener {
     }
   }
 
-    private void playlistPlayButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_playlistPlayButtonActionPerformed
+    private void playlistPlayButtonActionPerformed(ActionEvent evt) {
       playlistFindControl.hide(false);
       boolean force = forcePlay;
       forcePlay = false;
@@ -5708,22 +5708,22 @@ public class GUI extends JFrame implements GuiListener {
           playlistItems[i].stop();
         }
       }
-    }//GEN-LAST:event_playlistPlayButtonActionPerformed
+    }
 
-    private void playlistPlayMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_playlistPlayMenuItemActionPerformed
+    private void playlistPlayMenuItemActionPerformed(ActionEvent evt) {
       playlistPlayButtonActionPerformed(null);
-    }//GEN-LAST:event_playlistPlayMenuItemActionPerformed
+    }
 
-    private void playlistSaveFolderMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_playlistSaveFolderMenuItemActionPerformed
+    private void playlistSaveFolderMenuItemActionPerformed(ActionEvent evt) {
       playlistFileChooser.setSelectedFile(new File(playlistDir));
       if (save(playlistFileChooser)) {
         playlistDir = playlistFileChooser.getSelectedFile().getPath();
       }
-    }//GEN-LAST:event_playlistSaveFolderMenuItemActionPerformed
+    }
 
-    private void playlistMoveUpButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_playlistMoveUpButtonActionPerformed
+    private void playlistMoveUpButtonActionPerformed(ActionEvent evt) {
       playlistMove(true);
-    }//GEN-LAST:event_playlistMoveUpButtonActionPerformed
+    }
 
   private void playlistMove(boolean up) {
     playlistFindControl.hide(true);
@@ -5744,19 +5744,19 @@ public class GUI extends JFrame implements GuiListener {
     }
   }
 
-    private void playlistMoveUpMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_playlistMoveUpMenuItemActionPerformed
+    private void playlistMoveUpMenuItemActionPerformed(ActionEvent evt) {
       playlistMoveUpButtonActionPerformed(null);
-    }//GEN-LAST:event_playlistMoveUpMenuItemActionPerformed
+    }
 
-    private void playlistMoveDownButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_playlistMoveDownButtonActionPerformed
+    private void playlistMoveDownButtonActionPerformed(ActionEvent evt) {
       playlistMove(false);
-    }//GEN-LAST:event_playlistMoveDownButtonActionPerformed
+    }
 
-    private void playlistMoveDownMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_playlistMoveDownMenuItemActionPerformed
+    private void playlistMoveDownMenuItemActionPerformed(ActionEvent evt) {
       playlistMoveDownButtonActionPerformed(null);
-    }//GEN-LAST:event_playlistMoveDownMenuItemActionPerformed
+    }
 
-    private void playlistRemoveButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_playlistRemoveButtonActionPerformed
+    private void playlistRemoveButtonActionPerformed(ActionEvent evt) {
       playlistFindControl.hide(true);
       synchronized (playlistSyncTable.lock) {
         int[] viewRows = playlistSyncTable.table.getSelectedRows();
@@ -5799,7 +5799,7 @@ public class GUI extends JFrame implements GuiListener {
 
         selectFirstRow(viewRows);
       }
-    }//GEN-LAST:event_playlistRemoveButtonActionPerformed
+    }
 
   private void selectFirstRow(int[] viewRows) {
     Arrays.sort(viewRows);
@@ -5812,19 +5812,19 @@ public class GUI extends JFrame implements GuiListener {
     }
   }
 
-    private void playlistRemoveMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_playlistRemoveMenuItemActionPerformed
+    private void playlistRemoveMenuItemActionPerformed(ActionEvent evt) {
       playlistRemoveButtonActionPerformed(null);
-    }//GEN-LAST:event_playlistRemoveMenuItemActionPerformed
+    }
 
-    private void playlistCopySelectionMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_playlistCopySelectionMenuItemActionPerformed
+    private void playlistCopySelectionMenuItemActionPerformed(ActionEvent evt) {
       if (playlistSyncTable.getSelectedRowCount() != 0) {
         playlistTableCopyListener.actionPerformed(new ActionEvent(playlistSyncTable, 0, Constant.COPY));
       }
-    }//GEN-LAST:event_playlistCopySelectionMenuItemActionPerformed
+    }
 
-    private void playlistOpenMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_playlistOpenMenuItemActionPerformed
+    private void playlistOpenMenuItemActionPerformed(ActionEvent evt) {
       playlistOpenButtonActionPerformed(null);
-    }//GEN-LAST:event_playlistOpenMenuItemActionPerformed
+    }
 
   private boolean isPlaylistActive() {
     boolean isPlaylistActive = false;
@@ -5839,26 +5839,26 @@ public class GUI extends JFrame implements GuiListener {
     return isPlaylistActive;
   }
 
-    private void playlistPlayButtonMousePressed(MouseEvent evt) {//GEN-FIRST:event_playlistPlayButtonMousePressed
+    private void playlistPlayButtonMousePressed(MouseEvent evt) {
       if ((ActionEvent.CTRL_MASK & evt.getModifiers()) == ActionEvent.CTRL_MASK) {
         forcePlay = true;
       }
-    }//GEN-LAST:event_playlistPlayButtonMousePressed
+    }
 
-    private void playlistPlayMenuItemMousePressed(MouseEvent evt) {//GEN-FIRST:event_playlistPlayMenuItemMousePressed
+    private void playlistPlayMenuItemMousePressed(MouseEvent evt) {
       playlistPlayButtonMousePressed(evt);
-    }//GEN-LAST:event_playlistPlayMenuItemMousePressed
+    }
 
-    private void playlistTableMouseClicked(MouseEvent evt) {//GEN-FIRST:event_playlistTableMouseClicked
+    private void playlistTableMouseClicked(MouseEvent evt) {
       if (evt.getClickCount() == 2) {
         playlistPlayButtonMousePressed(evt);
         playlistPlayButtonActionPerformed(null);
       }
       playlistTableValueChanged(new ListSelectionEvent(playlistSyncTable.getSelectionModel(), playlistSyncTable.getSelectedRow(), -1, false));
-    }//GEN-LAST:event_playlistTableMouseClicked
+    }
 
   @SuppressWarnings("unchecked")
-    private void playlistShowNonVideoItemsCheckBoxMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_playlistShowNonVideoItemsCheckBoxMenuItemActionPerformed
+    private void playlistShowNonVideoItemsCheckBoxMenuItemActionPerformed(ActionEvent evt) {
     synchronized (playlistSyncTable.lock) {
       ((DefaultRowSorter<TableModel, Integer>) playlistSyncTable.table.getRowSorter()).setRowFilter(playlistShowNonVideoItemsCheckBoxMenuItem.isSelected()
               ? null : new RowFilter<TableModel, Integer>() {
@@ -5868,22 +5868,22 @@ public class GUI extends JFrame implements GuiListener {
         }
       });
     }
-    }//GEN-LAST:event_playlistShowNonVideoItemsCheckBoxMenuItemActionPerformed
+    }
 
-    private void languageCountryOkButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_languageCountryOkButtonActionPerformed
+    private void languageCountryOkButtonActionPerformed(ActionEvent evt) {
       languageCountryDialog.setVisible(false);
-    }//GEN-LAST:event_languageCountryOkButtonActionPerformed
+    }
 
-    private void watchOnDeviceMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_watchOnDeviceMenuItemActionPerformed
+    private void watchOnDeviceMenuItemActionPerformed(ActionEvent evt) {
       findControl.hide(false);
       try {
         Connection.browse(Str.get(Constant.WINDOWS ? 718 : (Constant.MAC ? 719 : 720)));
       } catch (Exception e) {
         showException(e);
       }
-    }//GEN-LAST:event_watchOnDeviceMenuItemActionPerformed
+    }
 
-    private void exitBackupModeButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_exitBackupModeButtonActionPerformed
+    private void exitBackupModeButtonActionPerformed(ActionEvent evt) {
       exitBackupModeButton.setText(null);
       exitBackupModeButton.setBorderPainted(false);
       exitBackupModeButton.setEnabled(false);
@@ -5898,49 +5898,49 @@ public class GUI extends JFrame implements GuiListener {
       if (!downloadLink2Button.isEnabled() && workerListener.isTorrentSearchDone() && resultsSyncTable.getSelectedRows().length == 1) {
         UI.enable(true, downloadLink2Button, downloadLink2MenuItem, emailDownloadLink2MenuItem, copyDownloadLink2MenuItem);
       }
-    }//GEN-LAST:event_exitBackupModeButtonActionPerformed
+    }
 
-    private void playlistReloadGroupMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_playlistReloadGroupMenuItemActionPerformed
+    private void playlistReloadGroupMenuItemActionPerformed(ActionEvent evt) {
       playlistReloadGroupButtonActionPerformed(null);
-    }//GEN-LAST:event_playlistReloadGroupMenuItemActionPerformed
+    }
 
-    private void playlistFindTextFieldKeyPressed(KeyEvent evt) {//GEN-FIRST:event_playlistFindTextFieldKeyPressed
+    private void playlistFindTextFieldKeyPressed(KeyEvent evt) {
       playlistFindControl.find(evt, new Runnable() {
         @Override
         public void run() {
           playlistPlayButtonActionPerformed(null);
         }
       }, playlistSyncTable);
-    }//GEN-LAST:event_playlistFindTextFieldKeyPressed
+    }
 
-    private void playlistBanGroupMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_playlistBanGroupMenuItemActionPerformed
+    private void playlistBanGroupMenuItemActionPerformed(ActionEvent evt) {
       playlistBanGroupButtonActionPerformed(null);
-    }//GEN-LAST:event_playlistBanGroupMenuItemActionPerformed
+    }
 
-    private void downloadQualityButtonMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_downloadQualityButtonMenuItemActionPerformed
+    private void downloadQualityButtonMenuItemActionPerformed(ActionEvent evt) {
       subtitleFormat = getFormat();
       if (evt.getModifiers() == (ActionEvent.CTRL_MASK | ActionEvent.SHIFT_MASK)) {
         timedMsg(evt.getActionCommand());
       }
-    }//GEN-LAST:event_downloadQualityButtonMenuItemActionPerformed
+    }
 
-    private void playlistOpenButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_playlistOpenButtonActionPerformed
+    private void playlistOpenButtonActionPerformed(ActionEvent evt) {
       playlistFindControl.hide(false);
       PlaylistItem playlistItem = selectedPlaylistItem();
       if (playlistItem != null) {
         playlistItem.open();
       }
-    }//GEN-LAST:event_playlistOpenButtonActionPerformed
+    }
 
-    private void playlistReloadGroupButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_playlistReloadGroupButtonActionPerformed
+    private void playlistReloadGroupButtonActionPerformed(ActionEvent evt) {
       playlistFindControl.hide(true);
       PlaylistItem playlistItem = selectedPlaylistItem();
       if (playlistItem != null) {
         workerListener.reloadGroup(playlistItem);
       }
-    }//GEN-LAST:event_playlistReloadGroupButtonActionPerformed
+    }
 
-    private void playlistBanGroupButtonActionPerformed(ActionEvent evt) {//GEN-FIRST:event_playlistBanGroupButtonActionPerformed
+    private void playlistBanGroupButtonActionPerformed(ActionEvent evt) {
       playlistFindControl.hide(false);
       PlaylistItem playlistItem = selectedPlaylistItem();
       if (playlistItem == null) {
@@ -5958,34 +5958,34 @@ public class GUI extends JFrame implements GuiListener {
       }
       playlistBanGroupButton.setIcon(icon);
       playlistBanGroupMenuItem.setText(Str.str(textKey));
-    }//GEN-LAST:event_playlistBanGroupButtonActionPerformed
+    }
 
-    private void popularTVShowsMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_popularTVShowsMenuItemActionPerformed
+    private void popularTVShowsMenuItemActionPerformed(ActionEvent evt) {
       doPopularVideosSearch(true, false, false, popularTVShowsMenuItem);
-    }//GEN-LAST:event_popularTVShowsMenuItemActionPerformed
+    }
 
-    private void popularNewHQMoviesMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_popularNewHQMoviesMenuItemActionPerformed
+    private void popularNewHQMoviesMenuItemActionPerformed(ActionEvent evt) {
       doPopularVideosSearch(false, true, false, popularNewHQMoviesMenuItem);
-    }//GEN-LAST:event_popularNewHQMoviesMenuItemActionPerformed
+    }
 
-    private void popularNewHQTVShowsMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_popularNewHQTVShowsMenuItemActionPerformed
+    private void popularNewHQTVShowsMenuItemActionPerformed(ActionEvent evt) {
       doPopularVideosSearch(true, true, false, popularNewHQTVShowsMenuItem);
-    }//GEN-LAST:event_popularNewHQTVShowsMenuItemActionPerformed
+    }
 
-    private void playlistTableKeyPressed(KeyEvent evt) {//GEN-FIRST:event_playlistTableKeyPressed
+    private void playlistTableKeyPressed(KeyEvent evt) {
       KeyStroke keyStroke = KeyStroke.getKeyStrokeForEvent(evt);
       if (keyStroke.equals(KeyStroke.getKeyStroke(KeyEvent.VK_DELETE, 0))) {
         playlistRemoveButtonActionPerformed(null);
       } else if (keyStroke.equals(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0))) {
         playlistPlayButtonActionPerformed(null);
       }
-    }//GEN-LAST:event_playlistTableKeyPressed
+    }
 
-    private void hearSummaryMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_hearSummaryMenuItemActionPerformed
+    private void hearSummaryMenuItemActionPerformed(ActionEvent evt) {
       readSummaryButtonActionPerformed(evt);
-    }//GEN-LAST:event_hearSummaryMenuItemActionPerformed
+    }
 
-    private void banTitleMenuMenuSelected(MenuEvent evt) {//GEN-FIRST:event_banTitleMenuMenuSelected
+    private void banTitleMenuMenuSelected(MenuEvent evt) {
       Container menu = (Container) evt.getSource();
       menu.removeAll();
       List<String> titles = new ArrayList<String>(100);
@@ -6075,32 +6075,32 @@ public class GUI extends JFrame implements GuiListener {
           ((Container) menu.add(new JMenu(" "))).add(scrollPane);
         }
       }
-    }//GEN-LAST:event_banTitleMenuMenuSelected
+    }
 
   private static String bannedTitle(String id, String title, String year) {
     return Regex.htmlToPlainText(title) + " (" + UI.innerHTML(year) + ") (" + id + ')';
   }
 
-    private void searchBanTitleMenuMenuSelected(MenuEvent evt) {//GEN-FIRST:event_searchBanTitleMenuMenuSelected
+    private void searchBanTitleMenuMenuSelected(MenuEvent evt) {
       banTitleMenuMenuSelected(evt);
-    }//GEN-LAST:event_searchBanTitleMenuMenuSelected
+    }
 
-    private void playlistCopyDownloadLinkMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_playlistCopyDownloadLinkMenuItemActionPerformed
+    private void playlistCopyDownloadLinkMenuItemActionPerformed(ActionEvent evt) {
       PlaylistItem playlistItem = selectedPlaylistItem();
       if (playlistItem != null) {
         UI.exportToClipboard(playlistItem.link());
       }
-    }//GEN-LAST:event_playlistCopyDownloadLinkMenuItemActionPerformed
+    }
 
-    private void popularMoviesMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_popularMoviesMenuItemActionPerformed
+    private void popularMoviesMenuItemActionPerformed(ActionEvent evt) {
       doPopularVideosSearch(false, false, false, popularMoviesMenuItem);
-    }//GEN-LAST:event_popularMoviesMenuItemActionPerformed
+    }
 
-  private void trailerPlayerRadioButtonMenuItemActionPerformed(ActionEvent evt) {//GEN-FIRST:event_trailerPlayerRadioButtonMenuItemActionPerformed
-    if (evt.getModifiers() == ActionEvent.CTRL_MASK) {
+  private void trailerPlayerRadioButtonMenuItemActionPerformed(ActionEvent evt) {
+    if ((ActionEvent.CTRL_MASK & evt.getModifiers()) == ActionEvent.CTRL_MASK) { // A shortcut (Ctrl, and Shift for 1440 and 2160) shows what it chose
       timedMsg(evt.getActionCommand());
     }
-  }//GEN-LAST:event_trailerPlayerRadioButtonMenuItemActionPerformed
+  }
 
   private void exportSummaryLink(SelectedTableRow row, VideoStrExportListener strExportListener) {
     strExportListener.export(ContentType.TITLE, String.format(Str.get(781), row.video.id), false, this);
@@ -6281,8 +6281,261 @@ public class GUI extends JFrame implements GuiListener {
     }
   }
 
+  // Menu items added after initComponents(). Radio button menu items are added to the end of their button groups, because the settings save the selection in
+  // a group as an index.
+  private void initMenuItems() {
+    download1440HDRadioButtonMenuItem = qualityMenuItem(Constant.HD1440, KeyEvent.VK_2);
+    download2160HDRadioButtonMenuItem = qualityMenuItem(Constant.HD2160, KeyEvent.VK_4);
+
+    // Shift doubles the resolution of the key's own trailer quality: Ctrl+I is 720, Ctrl+Shift+I 1440, Ctrl+U 1080 and Ctrl+Shift+U 2160
+    trailerMediaPlayer1440RadioButtonMenuItem = UI.newJRadioButtonMenuItem();
+    trailerMediaPlayer1440RadioButtonMenuItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_I, InputEvent.SHIFT_DOWN_MASK | InputEvent.CTRL_DOWN_MASK));
+    trailerMediaPlayer2160RadioButtonMenuItem = UI.newJRadioButtonMenuItem();
+    trailerMediaPlayer2160RadioButtonMenuItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_U, InputEvent.SHIFT_DOWN_MASK | InputEvent.CTRL_DOWN_MASK));
+    for (JRadioButtonMenuItem menuItem : new JRadioButtonMenuItem[]{trailerMediaPlayer1440RadioButtonMenuItem, trailerMediaPlayer2160RadioButtonMenuItem}) {
+      menuItem.addActionListener(this::trailerPlayerRadioButtonMenuItemActionPerformed);
+      trailerPlayerMenu.insert(menuItem, 0); // At the top, from the highest quality down
+    }
+
+    speedLimitsMenuItem = new JMenuItem();
+    speedLimitsMenuItem.addActionListener(evt -> setSpeedLimits());
+    networkAdapterMenuItem = new JMenuItem();
+    networkAdapterMenuItem.addActionListener(evt -> setNetworkAdapter());
+    int index = downloadMenu.getPopupMenu().getComponentIndex(portMenuItem);
+    downloadMenu.insert(speedLimitsMenuItem, index + 1);
+    downloadMenu.insert(networkAdapterMenuItem, index + 2);
+
+    updateMenuItemTexts();
+  }
+
+  private JRadioButtonMenuItem qualityMenuItem(String quality, int key) {
+    JRadioButtonMenuItem menuItem = UI.newJRadioButtonMenuItem();
+    menuItem.setText(quality);
+    menuItem.setAccelerator(KeyStroke.getKeyStroke(key, InputEvent.SHIFT_DOWN_MASK | InputEvent.CTRL_DOWN_MASK));
+    menuItem.addActionListener(this::downloadQualityButtonMenuItemActionPerformed);
+    downloadQualityMenu.add(menuItem);
+    return menuItem;
+  }
+
+  private void updateMenuItemTexts() {
+    if (speedLimitsMenuItem == null) {
+      return;
+    }
+    trailerMediaPlayer1440RadioButtonMenuItem.setText(Str.str("GUI.trailerMediaPlayer1440RadioButtonMenuItem.text"));
+    trailerMediaPlayer2160RadioButtonMenuItem.setText(Str.str("GUI.trailerMediaPlayer2160RadioButtonMenuItem.text"));
+    speedLimitsMenuItem.setText(Str.str("GUI.speedLimitsMenuItem.text"));
+    networkAdapterMenuItem.setText(Str.str("GUI.networkAdapterMenuItem.text"));
+  }
+
+  // Plays the magnet links in the text, which are separated by white space. Returns whether there were any.
+  private boolean playMagnetLinks(String text) {
+    boolean hasMagnetLinks = false;
+    for (String link : Regex.split(text.trim(), "\\s++")) {
+      String magnetLink = MagnetLink.normalize(link);
+      if (magnetLink != null) {
+        workerListener.playMagnetLink(magnetLink, MagnetLink.name(magnetLink));
+        hasMagnetLinks = true;
+      }
+    }
+    return hasMagnetLinks;
+  }
+
+  // Magnet links and torrent files can be dropped on or pasted into the playlist to play them. That's the only way, and the FAQ is the only place that says
+  // so: VidMasta keeps torrents and magnet links out of sight, so that only users who know about them see them.
+  private void initPlaylistDropAndPaste() {
+    DropTargetAdapter dropTargetListener = new DropTargetAdapter() {
+      @Override
+      public void drop(DropTargetDropEvent evt) {
+        evt.acceptDrop(DnDConstants.ACTION_COPY);
+        evt.dropComplete(playDropped(evt.getTransferable()));
+      }
+    };
+    for (Component component : new Component[]{playlistTable, playlistScrollPane.getViewport()}) {
+      new DropTarget(component, DnDConstants.ACTION_COPY, dropTargetListener, true);
+    }
+    String playPastedActionMapKey = "playPasted";
+    playlistTable.getInputMap(JComponent.WHEN_FOCUSED).put(KeyStroke.getKeyStroke(KeyEvent.VK_V, InputEvent.CTRL_DOWN_MASK), playPastedActionMapKey);
+    playlistTable.getActionMap().put(playPastedActionMapKey, new AbstractAction() {
+      private static final long serialVersionUID = 1L;
+
+      @Override
+      public void actionPerformed(ActionEvent evt) {
+        playDropped(Toolkit.getDefaultToolkit().getSystemClipboard().getContents(null));
+      }
+    });
+  }
+
+  // Plays the torrent files or magnet links that were dropped or pasted. Returns whether there were any. The text is tried too when there are no torrent
+  // files, because a dropped link can come as a list of files as well (on Linux, browsers give links as URI lists, which Java turns into lists of only the
+  // local files, so a magnet link's list is empty).
+  private boolean playDropped(Transferable transferable) {
+    if (transferable == null) {
+      return false;
+    }
+    try {
+      if (transferable.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+        boolean hasTorrentFiles = false;
+        for (Object file : (List<?>) transferable.getTransferData(DataFlavor.javaFileListFlavor)) {
+          if (file instanceof File && ((File) file).isFile() && ((File) file).getName().toLowerCase(Locale.ENGLISH).endsWith(Constant.TORRENT)) {
+            workerListener.playTorrentFile((File) file);
+            hasTorrentFiles = true;
+          }
+        }
+        if (hasTorrentFiles) {
+          return true;
+        }
+      }
+    } catch (Exception e) {
+      if (Debug.DEBUG) {
+        Debug.print(e);
+      }
+    }
+    try {
+      if (transferable.isDataFlavorSupported(DataFlavor.stringFlavor)) {
+        return playMagnetLinks((String) transferable.getTransferData(DataFlavor.stringFlavor));
+      }
+    } catch (Exception e) {
+      if (Debug.DEBUG) {
+        Debug.print(e);
+      }
+    }
+    return false;
+  }
+
+  private void setSpeedLimits() {
+    JSpinner maxDownloadSpeedSpinner = speedSpinner(maxDownloadSpeed), maxUploadSpeedSpinner = speedSpinner(maxUploadSpeed);
+    JPanel panel = new JPanel(new GridBagLayout());
+    addRow(panel, 0, new JLabel(Str.str("maxDownloadSpeed")), maxDownloadSpeedSpinner);
+    addRow(panel, 1, new JLabel(Str.str("maxUploadSpeed")), maxUploadSpeedSpinner);
+    addRow(panel, 2, new JLabel(Str.str("noSpeedLimit")), null);
+    if (showOptionDialog(panel, Str.str("GUI.speedLimitsMenuItem.text"), JOptionPane.OK_CANCEL_OPTION, true) != JOptionPane.OK_OPTION) {
+      return;
+    }
+    maxDownloadSpeed = speed(maxDownloadSpeedSpinner);
+    maxUploadSpeed = speed(maxUploadSpeedSpinner);
+    workerListener.networkSettingsChanged();
+  }
+
+  private static JSpinner speedSpinner(int speed) {
+    JSpinner spinner = new JSpinner(new SpinnerNumberModel(speed, 0, MAX_SPEED, 50));
+    ((JSpinner.DefaultEditor) spinner.getEditor()).getTextField().setColumns(7);
+    return spinner;
+  }
+
+  // The spinner's speed, including one typed but not entered yet
+  private static int speed(JSpinner spinner) {
+    try {
+      spinner.commitEdit();
+    } catch (ParseException e) {
+      if (Debug.DEBUG) {
+        Debug.print(e);
+      }
+    }
+    return ((Number) spinner.getValue()).intValue();
+  }
+
+  // A speed setting, which is 0 (no limit) if it isn't valid
+  private static int speed(String speed) {
+    try {
+      int speedNum = Integer.parseInt(speed.trim());
+      return speedNum < 0 || speedNum > MAX_SPEED ? 0 : speedNum;
+    } catch (NumberFormatException e) {
+      if (Debug.DEBUG) {
+        Debug.print(e);
+      }
+      return 0;
+    }
+  }
+
+  private static void addRow(JPanel panel, int row, JComponent component1, JComponent component2) {
+    GridBagConstraints constraints = new GridBagConstraints();
+    constraints.gridx = 0;
+    constraints.gridy = row;
+    constraints.anchor = GridBagConstraints.WEST;
+    constraints.insets = new Insets(row == 0 ? 0 : 8, 0, 0, 10);
+    if (component2 == null) {
+      constraints.gridwidth = 2;
+      panel.add(component1, constraints);
+      return;
+    }
+    panel.add(component1, constraints);
+    constraints.gridx = 1;
+    constraints.insets = new Insets(row == 0 ? 0 : 8, 0, 0, 0);
+    panel.add(component2, constraints);
+  }
+
+  // The dialog shows at once with the chosen adapter, and lists the others once they're found, which takes a moment on Windows. VidMasta's loading icon is
+  // beside the list meanwhile.
+  private void setNetworkAdapter() {
+    final Map<String, String> adapters = new HashMap<String, String>(16); // The listed adapters, mapped to their display names (only used on the EDT)
+    final JComboBox<String> adapterComboBox = new JComboBox<String>();
+    adapterComboBox.addItem(Str.str("any"));
+    if (networkAdapter != null) {
+      adapters.put(networkAdapter, networkAdapter);
+      adapterComboBox.addItem(networkAdapter);
+      adapterComboBox.setSelectedItem(networkAdapter);
+    }
+    final JCheckBox requiredCheckBox = new JCheckBox(Str.str("networkAdapterRequired"), isNetworkAdapterRequired);
+    requiredCheckBox.setEnabled(adapterComboBox.getSelectedIndex() > 0);
+    adapterComboBox.addActionListener(evt -> requiredCheckBox.setEnabled(adapterComboBox.getSelectedIndex() > 0));
+    final JLabel adapterLoadingLabel = new JLabel(loadingIcon);
+    adapterLoadingLabel.setBorder(BorderFactory.createEmptyBorder(0, 6, 0, 0));
+    JPanel adapterPanel = new JPanel(new FlowLayout(FlowLayout.LEADING, 0, 0));
+    adapterPanel.add(adapterComboBox);
+    adapterPanel.add(adapterLoadingLabel);
+    final JPanel panel = new JPanel(new GridBagLayout());
+    addRow(panel, 0, new JLabel(Str.str("networkAdapter")), adapterPanel);
+    addRow(panel, 1, requiredCheckBox, null);
+    addRow(panel, 2, new JLabel("<html><div width=\"420\">" + Str.str("networkAdapterTip") + "</div></html>"), null);
+    final String chosenAdapter = networkAdapter;
+    Worker.submit(() -> {
+      Map<String, String> foundAdapters = networkAdapters(chosenAdapter);
+      UI.run(false, () -> {
+        String selectedAdapter = (adapterComboBox.getSelectedIndex() > 0 ? adapters.get((String) adapterComboBox.getSelectedItem()) : null);
+        adapters.clear();
+        adapters.putAll(foundAdapters);
+        DefaultComboBoxModel<String> model = new DefaultComboBoxModel<String>();
+        model.addElement(Str.str("any"));
+        for (Entry<String, String> adapter : foundAdapters.entrySet()) {
+          model.addElement(adapter.getKey());
+          if (adapter.getValue().equals(selectedAdapter)) {
+            model.setSelectedItem(adapter.getKey());
+          }
+        }
+        adapterComboBox.hidePopup();
+        adapterComboBox.setModel(model);
+        requiredCheckBox.setEnabled(adapterComboBox.getSelectedIndex() > 0);
+        adapterLoadingLabel.setIcon(notLoadingIcon);
+        Container dialog = panel.getTopLevelAncestor();
+        if (dialog instanceof Window && dialog.isShowing()) {
+          ((Window) dialog).pack(); // The adapters' names can be longer than the chosen one
+        }
+      });
+    });
+    if (showOptionDialog(panel, Str.str("GUI.networkAdapterMenuItem.text"), JOptionPane.OK_CANCEL_OPTION, true) != JOptionPane.OK_OPTION) {
+      return;
+    }
+    networkAdapter = (adapterComboBox.getSelectedIndex() > 0 ? adapters.get((String) adapterComboBox.getSelectedItem()) : null);
+    isNetworkAdapterRequired = (networkAdapter != null && requiredCheckBox.isSelected());
+    workerListener.networkSettingsChanged();
+  }
+
+  // The network adapters as the network adapter dialog lists them (with the addresses of those that are connected), mapped to their display names, and the
+  // chosen one if it isn't there
+  private static Map<String, String> networkAdapters(String chosenAdapter) {
+    Map<String, String> adapters = new LinkedHashMap<String, String>();
+    for (Entry<String, List<String>> adapter : NetworkAdapters.list().entrySet()) {
+      List<String> addresses = adapter.getValue();
+      adapters.put(addresses.isEmpty() ? adapter.getKey() : adapter.getKey() + " (" + String.join(", ", addresses) + ')', adapter.getKey());
+    }
+    if (chosenAdapter != null && !adapters.containsValue(chosenAdapter)) {
+      adapters.put(chosenAdapter, chosenAdapter);
+    }
+    return adapters;
+  }
+
   // Puts an item for each language in the language menu: English first, then the others in alphabetical order of their English names, in two columns so that
-  // the menu fits on small screens. The form's items are kept for its languages. An item's name is its locale's, which is made at run time because Java 17 and
+  // the menu fits on small screens. The items made in initComponents() are kept for their languages. An item's name is its locale's, which is made at run time because Java 17 and
   // later name some locales differently than Java 8 (Indonesian is in_ID before and id_ID after) and the selected item is found by its locale's name.
   private void initLanguageMenu() {
     Map<String, AbstractButton> formButtons = new HashMap<>(8);
@@ -6372,7 +6625,7 @@ public class GUI extends JFrame implements GuiListener {
         ++i; // Backward compatibility
 
         playlistDir = getPath(settings, ++i);
-        usePeerBlock = Boolean.parseBoolean(settings[++i]);
+        ++i; // Backward compatibility
         i += restoreButtons(settings, i, playlistAutoOpenCheckBoxMenuItem, dummyMenuItem /* Backward compatibility */,
                 playlistShowNonVideoItemsCheckBoxMenuItem, playDefaultAppMenuItem);
         i += restoreColumnWidths(settings, i, resultsTable, yearCol, ratingCol);
@@ -6380,7 +6633,10 @@ public class GUI extends JFrame implements GuiListener {
         ++i; // Backward compatibility
 
         UI.select(downloaderButtonGroup, Integer.parseInt(settings[++i]));
-        UI.select(trailerPlayerButtonGroup2, Integer.parseInt(settings[++i]));
+        int trailerPlayer = Integer.parseInt(settings[++i]);
+        if (Constant.WINDOWS_XP_AND_HIGHER) {
+          selectTrailerPlayer(trailerPlayer);
+        }
         UI.select(downloadQualityButtonGroup, Integer.parseInt(settings[++i]));
         subtitleFormat = getFormat();
         splitPane.setResizeWeight(Double.parseDouble(settings[++i]));
@@ -6391,7 +6647,14 @@ public class GUI extends JFrame implements GuiListener {
             splitPane.setLastDividerLocation((int) ((splitPane.getHeight() - splitPane.getDividerSize()) * splitPane.getResizeWeight()));
           }
         }
-        restoreButtons(settings, i, autoConfirmCheckBoxMenuItem, searchBanTitleEnableCheckBoxMenuItem);
+        i += restoreButtons(settings, i, autoConfirmCheckBoxMenuItem, searchBanTitleEnableCheckBoxMenuItem);
+        String adapter = settings[++i];
+        networkAdapter = (adapter.equals(Constant.NULL) ? null : adapter);
+        boolean isRequired = Boolean.parseBoolean(settings[++i]);
+        isNetworkAdapterRequired = (networkAdapter != null && isRequired);
+        maxDownloadSpeed = speed(settings[++i]);
+        maxUploadSpeed = speed(settings[++i]);
+        workerListener.networkSettingsChanged();
 
         if (!updateSettings) {
           return;
@@ -6411,7 +6674,7 @@ public class GUI extends JFrame implements GuiListener {
       StringBuilder settings = new StringBuilder(1024);
       saveComboBoxes(settings, comboBoxSet1());
       saveButtons(settings, buttonSet1());
-      settings.append(usePeerBlock).append(Constant.NEWLINE); // Backward compatibility
+      settings.append(false).append(Constant.NEWLINE); // Backward compatibility
       saveButtons(settings, buttonSet2());
       saveComboBoxes(settings, proxyComboBox);
       String port = portTextField.getText().trim();
@@ -6436,7 +6699,7 @@ public class GUI extends JFrame implements GuiListener {
       saveButtons(settings, emailWithDefaultAppCheckBoxMenuItem);
       settings.append(savePosition(dummyDialog));
       savePaths(settings, playlistDir);
-      settings.append(usePeerBlock).append(Constant.NEWLINE);
+      settings.append(false).append(Constant.NEWLINE); // Backward compatibility
       saveButtons(settings, playlistAutoOpenCheckBoxMenuItem, dummyMenuItem /* Backward compatibility */, playlistShowNonVideoItemsCheckBoxMenuItem,
               playDefaultAppMenuItem);
       saveColumnWidths(settings, resultsTable, yearCol, ratingCol);
@@ -6451,11 +6714,15 @@ public class GUI extends JFrame implements GuiListener {
       settings.append(language).append(Constant.NEWLINE);
       settings.append(0).append(Constant.NEWLINE); // Backward compatibility
       settings.append(UI.selectedIndex(downloaderButtonGroup)).append(Constant.NEWLINE);
-      settings.append(UI.selectedIndex(trailerPlayerButtonGroup2)).append(Constant.NEWLINE);
+      settings.append(Constant.WINDOWS_XP_AND_HIGHER ? getTrailerPlayer() : -1).append(Constant.NEWLINE);
       settings.append(UI.selectedIndex(downloadQualityButtonGroup)).append(Constant.NEWLINE);
       settings.append(playlistShown.get() ? (splitPane.getDividerLocation() / (double) (splitPane.getHeight() - splitPane.getDividerSize()))
               : splitPane.getResizeWeight()).append(Constant.NEWLINE);
       saveButtons(settings, autoConfirmCheckBoxMenuItem, searchBanTitleEnableCheckBoxMenuItem);
+      settings.append(networkAdapter == null ? Constant.NULL : networkAdapter).append(Constant.NEWLINE);
+      settings.append(isNetworkAdapterRequired).append(Constant.NEWLINE);
+      settings.append(maxDownloadSpeed).append(Constant.NEWLINE);
+      settings.append(maxUploadSpeed).append(Constant.NEWLINE);
 
       IO.write(fileName, settings.toString().trim());
     }
@@ -6466,7 +6733,7 @@ public class GUI extends JFrame implements GuiListener {
     }
 
     private AbstractButton[] buttonSet1() {
-      return new AbstractButton[]{downloadSizeIgnoreCheckBox, safetyCheckBoxMenuItem, peerBlockMenuItem};
+      return new AbstractButton[]{downloadSizeIgnoreCheckBox, safetyCheckBoxMenuItem, dummyMenuItem /* Backward compatibility */};
     }
 
     private AbstractButton[] buttonSet2() {
@@ -6993,38 +7260,6 @@ public class GUI extends JFrame implements GuiListener {
     String[] proxyParts;
     showOptionalMsg(Str.str("browse" + type + "Link") + (proxy == null || proxy.equals(Constant.NO_PROXY) ? "" : ' ' + Str.str("setWebBrowserProxy",
             (proxyParts = Regex.split(proxy, 256))[0], proxyParts[1])), browserNotificationCheckBoxMenuItem);
-  }
-
-  @Override
-  public void startPeerBlock() {
-    if (playlistDownloaderRadioButtonMenuItem.isSelected()) {
-      return;
-    }
-    boolean canShowPeerBlock = peerBlockNotificationCheckBoxMenuItem.isSelected();
-    if (!Constant.WINDOWS_XP_AND_HIGHER || (!usePeerBlock && !canShowPeerBlock) || (new File(Constant.APP_DIR + Constant.PEER_BLOCK + "Running")).exists()) {
-      return;
-    }
-    if ((new File(Constant.APP_DIR + Constant.PEER_BLOCK + "Exit")).exists() || WindowsUtil.isProcessRunning(Constant.PEER_BLOCK)) {
-      usePeerBlock = false;
-      peerBlockNotificationCheckBoxMenuItem.setSelected(false);
-      IO.fileOp(Constant.APP_DIR + Constant.PEER_BLOCK + "Exit", IO.RM_FILE_NOW_AND_ON_EXIT);
-      return;
-    }
-    if (canShowPeerBlock && showConfirm(Str.str("startPeerblock"), peerBlockNotificationCheckBoxMenuItem) != JOptionPane.YES_OPTION) {
-      usePeerBlock = false;
-      return;
-    }
-
-    usePeerBlock = true;
-
-    try {
-      WindowsUtil.startPeerBlock();
-    } catch (Exception e) {
-      if (Debug.DEBUG) {
-        Debug.print(e);
-      }
-      showMsg(Str.str("peerblockStartError") + ' ' + ThrowableUtil.toString(e), Constant.ERROR_MSG);
-    }
   }
 
   private String save(final JFileChooser fileChooser, final FileFilter fileFilter, final String selectedFilePath, File file) throws Exception {
@@ -7649,13 +7884,32 @@ public class GUI extends JFrame implements GuiListener {
 
   @Override
   public int getTrailerPlayer() {
-    return UI.selectedIndex(trailerPlayerButtonGroup);
+    JRadioButtonMenuItem[] trailerPlayers = trailerPlayers();
+    for (int i = 1; i < trailerPlayers.length; i++) {
+      if (trailerPlayers[i].isSelected()) {
+        return i;
+      }
+    }
+    return 1;
+  }
+
+  private void selectTrailerPlayer(int trailerPlayer) {
+    JRadioButtonMenuItem[] trailerPlayers = trailerPlayers();
+    trailerPlayers[trailerPlayer >= 0 && trailerPlayer < trailerPlayers.length ? trailerPlayer : 1].setSelected(true);
+  }
+
+  // The trailer players by their numbers, which the settings save and VideoFinder reads. Newer ones get new numbers at the end, so that older settings stay
+  // right. Number 0 was "Media Player, Best Quality" (at most 1080p) until 31.3, and is now 1080p.
+  private JRadioButtonMenuItem[] trailerPlayers() {
+    return new JRadioButtonMenuItem[]{trailerMediaPlayer1080RadioButtonMenuItem, trailerMediaPlayer1080RadioButtonMenuItem, trailerMediaPlayer720RadioButtonMenuItem,
+      trailerMediaPlayer480RadioButtonMenuItem, trailerMediaPlayer360RadioButtonMenuItem, trailerMediaPlayer240RadioButtonMenuItem,
+      trailerWebBrowserPlayerRadioButtonMenuItem, trailerMediaPlayer1440RadioButtonMenuItem, trailerMediaPlayer2160RadioButtonMenuItem};
   }
 
   @Override
   public String getFormat() {
     for (AbstractButton button : new AbstractButton[]{downloadHighQualityRadioButtonMenuItem, downloadDVDQualityRadioButtonMenuItem,
-      download720HDQualityRadioButtonMenuItem, download1080HDRadioButtonMenuItem}) {
+      download720HDQualityRadioButtonMenuItem, download1080HDRadioButtonMenuItem, download1440HDRadioButtonMenuItem, download2160HDRadioButtonMenuItem}) {
       if (button.isSelected()) {
         return button.getText();
       }
@@ -7868,6 +8122,26 @@ public class GUI extends JFrame implements GuiListener {
   }
 
   @Override
+  public String getNetworkAdapter() {
+    return networkAdapter;
+  }
+
+  @Override
+  public boolean isNetworkAdapterRequired() {
+    return isNetworkAdapterRequired;
+  }
+
+  @Override
+  public int getMaxDownloadSpeed() {
+    return maxDownloadSpeed;
+  }
+
+  @Override
+  public int getMaxUploadSpeed() {
+    return maxUploadSpeed;
+  }
+
+  @Override
   public String wideSpace() {
     return UI.displayableStr(new JProgressBar(), "\u2004", " ");
   }
@@ -7919,7 +8193,7 @@ public class GUI extends JFrame implements GuiListener {
     String[] subtitleLanguages = Str.strs("GUI.subtitleLanguageComboBox.model");
     UI.update(movieSubtitleLanguageComboBox, true, subtitleLanguages);
     UI.update(tvSubtitleLanguageComboBox, true, subtitleLanguages);
-    String[] subtitleFormats = {Str.str("any"), Constant.HQ, Constant.DVD, Constant.HD720, Constant.HD1080};
+    String[] subtitleFormats = {Str.str("any"), Constant.HQ, Constant.DVD, Constant.HD720, Constant.HD1080, Constant.HD1440, Constant.HD2160};
     UI.update(movieSubtitleFormatComboBox, false, subtitleFormats);
     UI.update(tvSubtitleFormatComboBox, false, subtitleFormats);
     UI.update(maxDownloadSizeComboBox, false, UI.items(1, 100, 1, false, null, Str.str("infinity")));
@@ -8022,7 +8296,6 @@ public class GUI extends JFrame implements GuiListener {
     msgOKButton.setText(Str.str("GUI.msgOKButton.text"));
     noDownloaderRadioButtonMenuItem.setText(Str.str("GUI.noDownloaderRadioButtonMenuItem.text"));
     pasteMenuItem.setText(Str.str("GUI.pasteMenuItem.text"));
-    peerBlockNotificationCheckBoxMenuItem.setText(Str.str("GUI.peerBlockNotificationCheckBoxMenuItem.text"));
     playlistAutoOpenCheckBoxMenuItem.setText(Str.str("GUI.playlistAutoOpenCheckBoxMenuItem.text"));
     playlistBanGroupButton.setToolTipText(Str.str("GUI.playlistBanGroupButton.toolTipText"));
     playlistCopyDownloadLinkMenuItem.setText(Str.str("GUI.copyDownloadLink1MenuItem.text"));
@@ -8138,7 +8411,6 @@ public class GUI extends JFrame implements GuiListener {
     trailerMediaPlayer360RadioButtonMenuItem.setText(Str.str("GUI.trailerMediaPlayer360RadioButtonMenuItem.text"));
     trailerMediaPlayer480RadioButtonMenuItem.setText(Str.str("GUI.trailerMediaPlayer480RadioButtonMenuItem.text"));
     trailerMediaPlayer720RadioButtonMenuItem.setText(Str.str("GUI.trailerMediaPlayer720RadioButtonMenuItem.text"));
-    trailerMediaPlayerRadioButtonMenuItem.setText(Str.str("GUI.trailerMediaPlayerRadioButtonMenuItem.text"));
     trailerPlayerMenu.setText(Str.str("GUI.trailerPlayerMenu.text"));
     trailerWebBrowserPlayerRadioButtonMenuItem.setText(Str.str("GUI.trailerWebBrowserPlayerRadioButtonMenuItem.text"));
     tvCancelButton.setText(Str.str("GUI.tvCancelButton.text"));
@@ -8256,6 +8528,7 @@ public class GUI extends JFrame implements GuiListener {
     profileComboBox.setSelectedIndex(profileIndex == -1 ? 0 : profileIndex);
 
     initFileNameExtensionFilters();
+    updateMenuItemTexts();
 
     aboutEditorPane.setText(UI.about());
 
@@ -8266,7 +8539,6 @@ public class GUI extends JFrame implements GuiListener {
 
     resizeContent();
   }
-  // Variables declaration - do not modify//GEN-BEGIN:variables
   JDialog aboutDialog;
   JEditorPane aboutEditorPane;
   JMenuItem aboutMenuItem;
@@ -8416,7 +8688,6 @@ public class GUI extends JFrame implements GuiListener {
   JScrollPane msgScrollPane;
   JRadioButtonMenuItem noDownloaderRadioButtonMenuItem;
   JMenuItem pasteMenuItem;
-  JCheckBoxMenuItem peerBlockNotificationCheckBoxMenuItem;
   JCheckBoxMenuItem playlistAutoOpenCheckBoxMenuItem;
   JButton playlistBanGroupButton;
   JMenuItem playlistBanGroupMenuItem;
@@ -8584,7 +8855,6 @@ public class GUI extends JFrame implements GuiListener {
   JRadioButtonMenuItem trailerMediaPlayer360RadioButtonMenuItem;
   JRadioButtonMenuItem trailerMediaPlayer480RadioButtonMenuItem;
   JRadioButtonMenuItem trailerMediaPlayer720RadioButtonMenuItem;
-  JRadioButtonMenuItem trailerMediaPlayerRadioButtonMenuItem;
   ButtonGroup trailerPlayerButtonGroup;
   JMenu trailerPlayerMenu;
   JRadioButtonMenuItem trailerWebBrowserPlayerRadioButtonMenuItem;
@@ -8621,5 +8891,4 @@ public class GUI extends JFrame implements GuiListener {
   JList whitelistedList;
   JScrollPane whitelistedScrollPane;
   JButton whitelistedToBlacklistedButton;
-  // End of variables declaration//GEN-END:variables
 }
