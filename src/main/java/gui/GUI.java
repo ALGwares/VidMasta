@@ -62,7 +62,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.Random;
 import java.util.ResourceBundle;
@@ -151,6 +150,7 @@ import javax.swing.event.MenuEvent;
 import javax.swing.event.MenuListener;
 import javax.swing.event.PopupMenuEvent;
 import javax.swing.event.PopupMenuListener;
+import javax.swing.event.TableModelEvent;
 import javax.swing.filechooser.FileFilter;
 import javax.swing.filechooser.FileNameExtensionFilter;
 import javax.swing.plaf.basic.BasicSplitPaneUI;
@@ -230,9 +230,10 @@ public class GUI extends JFrame implements GuiListener {
           trailerMediaPlayer2160RadioButtonMenuItem;
   JMenuItem speedLimitsMenuItem, networkAdapterMenuItem;
   private static final int MAX_SPEED = 999_999;
-  private volatile String networkAdapter;
+  private volatile String networkAdapter, connectedNetworkAdapter, blockingNetworkAdapter;
   private volatile boolean isNetworkAdapterRequired;
   private volatile int maxDownloadSpeed, maxUploadSpeed;
+  private volatile Long numBlockedIps;
 
   public GUI(WorkerListener workerListener) throws Exception {
     this.workerListener = workerListener;
@@ -257,6 +258,12 @@ public class GUI extends JFrame implements GuiListener {
     resultsScrollBar.setUnitIncrement(increment);
     resultsScrollBar.setBlockIncrement(increment);
     playlistSyncTable = new SyncTable(playlistTable);
+    playlistSyncTable.tableModel.addTableModelListener(event -> {
+      int col = event.getColumn();
+      if (event.getType() != TableModelEvent.UPDATE || col == TableModelEvent.ALL_COLUMNS || col == playlistItemCol) { // Items added, removed or replaced
+        updatePlaylistDownloadsBlockedLabel();
+      }
+    });
     JScrollBar playlistScrollBar = playlistScrollPane.getVerticalScrollBar();
     playlistScrollBar.setUnitIncrement(increment);
     playlistScrollBar.setBlockIncrement(increment);
@@ -519,6 +526,9 @@ public class GUI extends JFrame implements GuiListener {
       label.setIcon(notLoadingIcon);
     }
     warningIcon = UI.icon("warning.png");
+    // Yellow (warningIcon is gray). The label centers the text's whole line height on the icon, which leaves the letters 1 px high: 2 px of
+    // space under the icon lowers them 1 px, centering them on the triangle.
+    playlistDownloadsBlockedLabel.setIcon(UI.withSpaceBelow(UI.icon("warning2.png"), 2));
     UI.setIcon(trashCanButton, "trashCan");
     playIcon = UI.icon("play.png");
     stopIcon = UI.icon("stop.png");
@@ -955,6 +965,7 @@ public class GUI extends JFrame implements GuiListener {
     summaryEditorPane = new JEditorPane();
     findTextField = new JTextField();
     playlistPanel = new JPanel();
+    playlistDownloadsBlockedLabel = new JLabel();
     playlistScrollPane = new JScrollPane();
     playlistTable = new JTable();
     playlistPlayButton = new JButton();
@@ -3063,6 +3074,9 @@ public class GUI extends JFrame implements GuiListener {
 
     resultsPanelLayout.linkSize(SwingConstants.VERTICAL, new Component[] {downloadLink1Button, downloadLink2Button, exitBackupModeButton, loadMoreResultsButton, readSummaryButton, watchTrailerButton});
 
+    playlistDownloadsBlockedLabel.setBorder(BorderFactory.createEmptyBorder(0, 0, 3, 0)); // 5 px under the icon, with its 2 px of space
+    playlistDownloadsBlockedLabel.setVisible(false);
+
     playlistScrollPane.setVerticalScrollBarPolicy(ScrollPaneConstants.VERTICAL_SCROLLBAR_ALWAYS);
     playlistScrollPane.setAutoscrolls(true);
 
@@ -3212,6 +3226,7 @@ public class GUI extends JFrame implements GuiListener {
       .addGroup(playlistPanelLayout.createSequentialGroup()
         .addGap(0, 0, 0)
         .addGroup(playlistPanelLayout.createParallelGroup(Alignment.LEADING)
+          .addComponent(playlistDownloadsBlockedLabel, 0, GroupLayout.DEFAULT_SIZE, Short.MAX_VALUE)
           .addComponent(playlistScrollPane, GroupLayout.DEFAULT_SIZE, 880, Short.MAX_VALUE)
           .addGroup(playlistPanelLayout.createSequentialGroup()
             .addComponent(playlistPlayButton)
@@ -3234,6 +3249,7 @@ public class GUI extends JFrame implements GuiListener {
     playlistPanelLayout.setVerticalGroup(playlistPanelLayout.createParallelGroup(Alignment.LEADING)
       .addGroup(playlistPanelLayout.createSequentialGroup()
         .addGap(0, 0, 0)
+        .addComponent(playlistDownloadsBlockedLabel)
         .addComponent(playlistScrollPane, GroupLayout.DEFAULT_SIZE, 286, Short.MAX_VALUE)
         .addPreferredGap(ComponentPlacement.UNRELATED)
         .addGroup(playlistPanelLayout.createParallelGroup(Alignment.LEADING)
@@ -7080,11 +7096,15 @@ public class GUI extends JFrame implements GuiListener {
           UI.run(false, () -> {
             timedMsgLabel.setText(msg);
             timedMsgDialog.pack();
-            timedMsgDialog.setLocationRelativeTo(GUI.this);
+            if (UI.isShowing(GUI.this)) {
+              timedMsgDialog.setLocationRelativeTo(GUI.this);
+            } else {
+              UI.centerOnScreen(timedMsgDialog);
+            }
             UI.show(timedMsgDialog);
           });
           try {
-            Thread.sleep(millis < 0 ? Regex.split(msg, " ").length * 400L : millis);
+            Thread.sleep(millis < 0 ? Str.readingMillis(msg) : millis);
             UI.run(false, () -> timedMsgDialog.setVisible(false));
           } catch (InterruptedException e) {
             if (Debug.DEBUG) {
@@ -7736,16 +7756,83 @@ public class GUI extends JFrame implements GuiListener {
 
   @Override
   public void setPlaylistPlayHint(Long numBlockedIps) {
-    String numBlockedIpsMsg = (numBlockedIps != null && numBlockedIps > 0 ? ' ' + Str.str("ipFiltering", Str.getNumFormat("#,###").format(numBlockedIps)) : "");
-    playlistPlayButton.setToolTipText(Str.str("GUI.playlistPlayButton.toolTipText") + numBlockedIpsMsg);
-    playlistPlayButton.putClientProperty("numBlockedIps", numBlockedIps);
-    playlistPlayButton.putClientProperty("numBlockedIpsMsg", numBlockedIpsMsg);
-    playlistPlayMenuItem.setToolTipText(Str.str("GUI.playlistPlayMenuItem.toolTipText") + numBlockedIpsMsg);
+    this.numBlockedIps = numBlockedIps;
+    updatePlaylistPlayHint();
+  }
+
+  @Override
+  public void setConnectedNetworkAdapter(String networkAdapter) {
+    connectedNetworkAdapter = networkAdapter;
+    updatePlaylistPlayHint();
+  }
+
+  @Override
+  public void setBlockingNetworkAdapter(String networkAdapter) {
+    blockingNetworkAdapter = networkAdapter;
+    UI.run(false, this::updatePlaylistDownloadsBlockedLabel);
+  }
+
+  // While the VPN kill switch blocks downloads, the playlist says so above its items, if any of them is a download (not only searches, such as for the next
+  // episode or a subtitle)
+  private void updatePlaylistDownloadsBlockedLabel() {
+    String networkAdapter = blockingNetworkAdapter;
+    boolean isShown = (networkAdapter != null && hasPlaylistDownload());
+    if (isShown) {
+      String msg = Str.str("networkAdapterNotConnected", networkAdapter);
+      playlistDownloadsBlockedLabel.setText(msg);
+      playlistDownloadsBlockedLabel.setToolTipText(msg); // For when the playlist is too narrow for all of it
+    }
+    if (playlistDownloadsBlockedLabel.isVisible() != isShown) {
+      playlistDownloadsBlockedLabel.setVisible(isShown);
+      playlistPanel.revalidate();
+      playlistPanel.repaint();
+    }
+  }
+
+  private boolean hasPlaylistDownload() {
+    synchronized (playlistSyncTable.lock) {
+      for (int row = playlistSyncTable.tableModel.getRowCount() - 1; row > -1; row--) {
+        if (((PlaylistItem) playlistSyncTable.tableModel.getValueAt(row, playlistItemCol)).isDownload()) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   @Override
   public String getNumBlockedIpsMsg() {
-    return Objects.toString(playlistPlayButton.getClientProperty("numBlockedIpsMsg"), "");
+    String numBlockedIpsMsg = numBlockedIpsMsg();
+    return numBlockedIpsMsg.isEmpty() ? "" : " (" + numBlockedIpsMsg + ')';
+  }
+
+  private String numBlockedIpsMsg() {
+    Long numIps = numBlockedIps;
+    return numIps != null && numIps > 0 ? Str.str("ipFiltering", Str.getNumFormat("#,###").format(numIps)) : "";
+  }
+
+  // The play button's and menu item's tooltips have a line for each protection that downloads have: the IP filter, and the chosen network adapter (such as
+  // a VPN's) while it's connected
+  private void updatePlaylistPlayHint() {
+    UI.run(false, () -> {
+      StringBuilder protections = new StringBuilder(128);
+      String networkAdapter = connectedNetworkAdapter;
+      for (String protection : new String[]{numBlockedIpsMsg(), networkAdapter == null ? "" : Str.str("networkAdapterConnected", networkAdapter)}) {
+        if (!protection.isEmpty()) {
+          protections.append("<br>").append(escapeHtml(protection));
+        }
+      }
+      playlistPlayButton.setToolTipText(toolTip(Str.str("GUI.playlistPlayButton.toolTipText"), protections));
+      playlistPlayMenuItem.setToolTipText(toolTip(Str.str("GUI.playlistPlayMenuItem.toolTipText"), protections));
+    });
+  }
+
+  private static String toolTip(String firstLine, CharSequence moreHtmlLines) {
+    return moreHtmlLines.length() == 0 ? firstLine : "<html>" + escapeHtml(firstLine) + moreHtmlLines + "</html>";
+  }
+
+  private static String escapeHtml(String text) {
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
   }
 
   private int showConfirm(final String msg, final JMenuItem menuItem) {
@@ -8310,7 +8397,8 @@ public class GUI extends JFrame implements GuiListener {
     playlistMoveUpMenuItem.setText(Str.str("GUI.playlistMoveUpMenuItem.text"));
     playlistOpenButton.setToolTipText(Str.str("GUI.playlistOpenButton.toolTipText"));
     playlistOpenMenuItem.setText(Str.str("GUI.playlistOpenMenuItem.text"));
-    setPlaylistPlayHint((Long) playlistPlayButton.getClientProperty("numBlockedIps"));
+    updatePlaylistPlayHint();
+    updatePlaylistDownloadsBlockedLabel();
     playlistPlayWithDefaultAppCheckBoxMenuItem.setText(Str.str("GUI.playlistPlayWithDefaultAppCheckBoxMenuItem.text"));
     playlistReloadGroupButton.setToolTipText(Str.str("GUI.playlistReloadGroupButton.toolTipText"));
     playlistReloadGroupMenuItem.setText(Str.str("GUI.playlistReloadGroupMenuItem.text"));
@@ -8696,6 +8784,7 @@ public class GUI extends JFrame implements GuiListener {
   JMenuItem playlistCopySelectionMenuItem;
   Separator playlistCopySeparator;
   JRadioButtonMenuItem playlistDownloaderRadioButtonMenuItem;
+  JLabel playlistDownloadsBlockedLabel;
   JFileChooser playlistFileChooser;
   JTextField playlistFindTextField;
   JMenu playlistMenu;

@@ -3,10 +3,14 @@ package util;
 import debug.Debug;
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.Collections;
 import java.util.Locale;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import javax.swing.JOptionPane;
 
 public class Constant implements IOConstant {
@@ -61,7 +65,7 @@ public class Constant implements IOConstant {
   public static final String EXE = ".exe", JAR = ".jar", JAR_OPTION = "-jar";
   public static final String PROGRAM_JAR = APP_TITLE + JAR;
   public static final String HOME_DIR = System.getProperty("user.home", ""), WORKING_DIR = System.getProperty("user.dir", ".");
-  public static final String PROGRAM_DIR, APP_DIR, CACHE_DIR, TEMP_DIR, TORRENTS_DIR, DESKTOP_DIR;
+  public static final String PROGRAM_DIR, APP_DIR, CACHE_DIR, TEMP_DIR, TORRENTS_DIR;
   public static final String JAVA;
 
   static {
@@ -72,7 +76,6 @@ public class Constant implements IOConstant {
     CACHE_DIR = APP_DIR + "cache" + FILE_SEPARATOR;
     TEMP_DIR = APP_DIR + "temp" + FILE_SEPARATOR;
     TORRENTS_DIR = APP_DIR + "torrents2" + FILE_SEPARATOR;
-    DESKTOP_DIR = (HOME_DIR.isEmpty() ? "" : HOME_DIR + FILE_SEPARATOR + "Desktop");
 
     if (WINDOWS) {
       double osVersion;
@@ -93,6 +96,59 @@ public class Constant implements IOConstant {
       WINDOWS_VISTA_AND_HIGHER = false;
       IS_64BIT_WINDOWS = false;
     }
+  }
+
+  // The desktop folder, found on first use. Not always Desktop in the home folder: on Windows, users can move it, and OneDrive's backup moves it into
+  // OneDrive's folder; on Linux, its name is in the user's language.
+  public static String desktopDir() {
+    return DesktopDir.PATH;
+  }
+
+  private static class DesktopDir {
+
+    static final String PATH = initDesktopDir();
+  }
+
+  private static String initDesktopDir() {
+    try {
+      String desktopDir = (WINDOWS ? WindowsUtil.desktopDir() : (MAC ? null : xdgDesktopDir()));
+      if (desktopDir != null && !desktopDir.isEmpty()) {
+        return desktopDir;
+      }
+    } catch (Throwable e) { // Also an error, such as when JNA's native library can't be loaded
+      if (Debug.DEBUG) {
+        Debug.print(e);
+      }
+    }
+    return (HOME_DIR.isEmpty() ? "" : HOME_DIR + FILE_SEPARATOR + "Desktop"); // Where it usually is
+  }
+
+  // The desktop folder in the user's XDG user directories file (as Linux desktops have), on a line like XDG_DESKTOP_DIR="$HOME/Desktop": a path in the home
+  // folder or an absolute one, in shell double quotes (a backslash quotes the next character), maybe followed by a comment. As when the file is run as a
+  // shell script (as xdg-user-dir does), the last such line counts. Null if there's none.
+  private static String xdgDesktopDir() throws IOException {
+    String configDir = System.getenv("XDG_CONFIG_HOME"); // Ignored unless it's an absolute path, as the XDG specification says
+    File userDirs = new File(configDir == null || !(new File(configDir)).isAbsolute() ? HOME_DIR + FILE_SEPARATOR + ".config" : configDir, "user-dirs.dirs");
+    if (HOME_DIR.isEmpty() || !userDirs.isFile()) {
+      return null;
+    }
+    Pattern desktopDirLine = Pattern.compile("\\s*+XDG_DESKTOP_DIR\\s*+=\\s*+\"((?:[^\"\\\\]|\\\\.)*+)\"\\s*+(?:#.*)?");
+    String desktopDir = null;
+    for (String line : Files.readAllLines(userDirs.toPath(), StandardCharsets.UTF_8)) {
+      Matcher desktopDirMatcher = desktopDirLine.matcher(line);
+      if (desktopDirMatcher.matches()) {
+        String path = desktopDirMatcher.group(1), homeDir = "";
+        if (path.equals("$HOME") || path.startsWith("$HOME/")) { // Not a quoted \$HOME, which is a folder's name
+          homeDir = HOME_DIR;
+          path = path.substring(5);
+        }
+        path = homeDir + path.replaceAll("\\\\([$`\"\\\\])", "$1");
+        if (path.startsWith("/")) {
+          desktopDir = path;
+        }
+      }
+    }
+    return desktopDir;
   }
 
   private static String initProgramDir() {

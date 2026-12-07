@@ -9,6 +9,7 @@ import com.sun.jna.platform.win32.KnownFolders;
 import com.sun.jna.platform.win32.Shell32;
 import com.sun.jna.platform.win32.Shell32Util;
 import com.sun.jna.platform.win32.ShellAPI.SHELLEXECUTEINFO;
+import com.sun.jna.platform.win32.ShlObj;
 import com.sun.jna.platform.win32.User32;
 import com.sun.jna.platform.win32.WinDef.HWND;
 import com.sun.jna.platform.win32.WinNT.HANDLE;
@@ -160,6 +161,11 @@ public class WindowsUtil {
       return true;
     }, null);
     return hasVisibleWindow.get();
+  }
+
+  // The desktop folder, wherever it is: users can move it, and OneDrive's backup moves it into OneDrive's folder
+  public static String desktopDir() {
+    return Shell32Util.getFolderPath(ShlObj.CSIDL_DESKTOPDIRECTORY);
   }
 
   public static void addTrayIcon(TrayIcon trayIcon) throws AWTException {

@@ -17,6 +17,7 @@ import com.biglybt.core.ipfilter.impl.IpFilterImpl;
 import com.biglybt.core.ipfilter.impl.IpRangeV4Impl;
 import com.biglybt.core.torrent.TOTorrent;
 import com.biglybt.core.torrent.impl.TOTorrentDeserialiseImpl;
+import com.biglybt.core.tracker.client.TRTrackerAnnouncer;
 import com.biglybt.core.util.AEDiagnostics;
 import com.biglybt.core.util.AEMonitor;
 import com.biglybt.core.util.Constants;
@@ -27,8 +28,11 @@ import com.biglybt.pif.PluginInterface;
 import com.biglybt.pif.PluginManagerDefaults;
 import com.biglybt.pif.PluginState;
 import com.biglybt.plugin.dht.DHTPlugin;
+import com.biglybt.plugin.dht.DHTPluginInterface.DHTInterface;
+import com.biglybt.plugin.dht.impl.DHTPluginImpl;
 import com.biglybt.plugin.magnet.MagnetPlugin;
 import com.biglybt.plugin.magnet.MagnetPluginProgressListener;
+import com.biglybt.plugin.tracker.dht.DHTTrackerPlugin;
 import debug.Debug;
 import java.awt.EventQueue;
 import java.io.File;
@@ -61,6 +65,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Matcher;
@@ -99,9 +104,20 @@ public class Magnet extends Thread {
   private static IpFilterInitializer ipFilterInitializer;
   private static final Object networkAdapterLock = new Object();
   private static final String LOOPBACK_ADDRESS = "127.0.0.1";
-  private static volatile GuiListener networkSettingsListener;
   private static Thread networkAdapterMonitor;
+  private static boolean isAzureusBindable; // Once initAzureus() has set BiglyBT up (setNetworkSettings()): before then, its settings can't be changed
   private static Boolean wasNetworkAdapterConnected;
+  // Seconds after the kill switch stops blocking downloads (such as when the VPN connects) when they're resumed: see bindToNetworkAdapter()
+  private static final int[] RESUME_DELAYS = {3, 20, 60};
+  private static int numResumesDone = RESUME_DELAYS.length; // Since the kill switch last stopped blocking downloads
+  private static long unblockTime;
+  private static final AtomicBoolean isReseedingDht = new AtomicBoolean();
+  private static String connectedNetworkAdapter, blockingNetworkAdapter;
+  // Checks of the chosen network adapter list the adapters without networkAdapterLock (see checkNetworkAdapter()), so they're numbered to be applied in order.
+  // With the lock: the latest check applied, when it started, and what it found.
+  private static final AtomicLong numNetworkAdapterChecks = new AtomicLong();
+  private static long appliedNetworkAdapterCheck, appliedNetworkAdapterCheckTime;
+  private static String checkedNetworkAdapter, checkedNetworkAdapterAddresses;
 
   public Magnet(String magnetLink) {
     this.magnetLink = magnetLink;
@@ -844,40 +860,98 @@ public class Magnet extends Thread {
 
   // Not on the caller's thread (the event dispatch thread): listing the network adapters, which Windows can be slow at, and BiglyBT's rebinding take a while.
   // Once BiglyBT is starting, not only once it has started: initAzureus() reads the settings before it creates the core, so a change made in between would
-  // otherwise be lost (the speed limits until the next change).
+  // otherwise be lost (the speed limits until the next change). Before then, the network adapter is checked again, so that the playlist says at once whether
+  // the kill switch blocks downloads.
   public static void changeNetworkSettings(GuiListener guiListener) {
-    if (azureusStarter != null && isAzureusConfigured.get()) {
-      Worker.submit(() -> setNetworkSettings(guiListener));
-    }
+    Worker.submit(() -> {
+      if (azureusStarter != null && isAzureusConfigured.get()) {
+        setNetworkSettings(guiListener);
+      } else {
+        checkNetworkAdapter(guiListener, false);
+      }
+    });
   }
 
   // Sets the speed limits, and binds BiglyBT's connections (to peers, trackers and the DHT) to the chosen network adapter, such as a VPN's. BiglyBT binds to
-  // the adapter's addresses, which are checked every few seconds, because they change (and a VPN's adapter can disappear) when the VPN
-  // reconnects. While a required adapter isn't connected, BiglyBT binds to the loopback address, so that no connection goes through another adapter.
+  // the adapter's addresses, which are checked every few seconds (startNetworkAdapterMonitor()), because they change (and a VPN's adapter can disappear)
+  // when the VPN reconnects. While a required adapter isn't connected, BiglyBT binds to the loopback address, so that no connection goes through another
+  // adapter. BiglyBT's start waits for its first binding, so that's done with the monitor's last check of the chosen adapter if it started in the last 15
+  // seconds (the monitor checks every 5), instead of listing the adapters again, which can take a second or more. The next check updates it.
   private static void setNetworkSettings(GuiListener guiListener) {
+    boolean isBound = false;
     synchronized (networkAdapterLock) { // Also for the speed limits, so that the last change's settings are the ones that stay
       COConfigurationManager.setParameter("Max Download Speed KBs", Math.max(guiListener.getMaxDownloadSpeed(), 0));
       COConfigurationManager.setParameter("Max Upload Speed KBs", Math.max(guiListener.getMaxUploadSpeed(), 0));
-      networkSettingsListener = guiListener;
-      bindToNetworkAdapter();
-      if (networkAdapterMonitor == null) {
-        (networkAdapterMonitor = new Thread(() -> {
+      if (!isAzureusBindable) {
+        isAzureusBindable = true;
+        if (appliedNetworkAdapterCheck != 0 && System.nanoTime() - appliedNetworkAdapterCheckTime < TimeUnit.SECONDS.toNanos(15) && Objects.equals(
+                checkedNetworkAdapter, guiListener.getNetworkAdapter())) {
+          bindToNetworkAdapter(guiListener, checkedNetworkAdapter, checkedNetworkAdapterAddresses);
+          isBound = true;
+        }
+      }
+    }
+    if (!isBound) {
+      checkNetworkAdapter(guiListener, true);
+    }
+    startNetworkAdapterMonitor(guiListener);
+  }
+
+  // Checks the chosen network adapter every few seconds from VidMasta's start, not only once BiglyBT has started, so that the playlist says whether the VPN
+  // kill switch blocks downloads before any starts
+  public static void startNetworkAdapterMonitor(GuiListener guiListener) {
+    synchronized (networkAdapterLock) {
+      if (networkAdapterMonitor != null) {
+        return;
+      }
+      (networkAdapterMonitor = new Thread(() -> {
+        try {
           while (true) {
-            try {
-              Thread.sleep(5000);
-              synchronized (networkAdapterLock) {
-                bindToNetworkAdapter();
-              }
-            } catch (InterruptedException e) {
-              return;
-            } catch (Exception e) {
-              if (Debug.DEBUG) {
-                Debug.print(e);
-              }
-            }
+            checkNetworkAdapter(guiListener, false);
+            Thread.sleep(5000);
           }
-        }, "network adapter monitor")).setDaemon(true);
-        networkAdapterMonitor.start();
+        } catch (InterruptedException e) {
+          if (Debug.DEBUG) {
+            Debug.print(e);
+          }
+        }
+      }, "network adapter monitor")).setDaemon(true);
+      networkAdapterMonitor.start();
+    }
+  }
+
+  // Checks the chosen network adapter and applies the result. The adapters are listed without networkAdapterLock, because that can take a second or more (on
+  // Windows, on Java 8), and BiglyBT's start waits for the lock. So checks can finish out of order, and one that finishes after a later one is dropped: its
+  // result is older. Errors are caught too, so that the monitor keeps going: on Windows, Java 8 throws java.lang.Error when listing the network adapters
+  // fails, which can happen while they change (such as when a VPN connects). BiglyBT's binding then stays as it is until the next check, or if isFailClosed
+  // (for a change of the network settings, such as BiglyBT's first binding), BiglyBT is bound as if the adapter weren't connected.
+  private static void checkNetworkAdapter(GuiListener guiListener, boolean isFailClosed) {
+    try {
+      long check = numNetworkAdapterChecks.incrementAndGet(), checkTime = System.nanoTime();
+      String adapter = guiListener.getNetworkAdapter(), addresses;
+      try {
+        addresses = (adapter == null ? null : NetworkAdapters.addresses(adapter));
+      } catch (Throwable e) {
+        if (!isFailClosed) {
+          throw e;
+        }
+        if (Debug.DEBUG) {
+          Debug.print(e);
+        }
+        addresses = null;
+      }
+      synchronized (networkAdapterLock) {
+        if (check > appliedNetworkAdapterCheck) {
+          appliedNetworkAdapterCheck = check;
+          appliedNetworkAdapterCheckTime = checkTime;
+          checkedNetworkAdapter = adapter;
+          checkedNetworkAdapterAddresses = addresses;
+          bindToNetworkAdapter(guiListener, adapter, addresses);
+        }
+      }
+    } catch (Throwable e) {
+      if (Debug.DEBUG) {
+        Debug.print(e);
       }
     }
   }
@@ -896,41 +970,109 @@ public class Magnet extends Thread {
     });
   }
 
-  // When the user starts a download: if the VPN kill switch blocks downloads because the chosen network adapter isn't connected, says to connect the VPN,
-  // without waiting for an answer
-  public static void warnIfNetworkAdapterNotConnected(GuiListener guiListener) {
-    String adapter = guiListener.getNetworkAdapter();
-    if (adapter != null && guiListener.isNetworkAdapterRequired()) {
-      Worker.submit(() -> {
-        if (NetworkAdapters.addresses(adapter) == null) {
-          guiListener.timedMsg(Str.str("networkAdapterNotConnected", adapter));
-        }
-      });
+  // With networkAdapterLock: applies a check that found the chosen adapter's addresses (null if it isn't connected). The playlist says when the VPN kill switch
+  // starts blocking downloads, and when it stops.
+  private static void bindToNetworkAdapter(GuiListener guiListener, String adapter, String addresses) {
+    boolean isRequired = adapter != null && guiListener.isNetworkAdapterRequired(), isConnected = adapter == null || addresses != null;
+    boolean isBlocked = isRequired && !isConnected;
+    if (isAzureusBindable) {
+      bindAzureus(addresses, isRequired, isConnected);
+    }
+    String currConnectedNetworkAdapter = (addresses == null ? null : adapter), currBlockingNetworkAdapter = (isBlocked ? adapter : null);
+    if (!Objects.equals(currConnectedNetworkAdapter, connectedNetworkAdapter)) {
+      guiListener.setConnectedNetworkAdapter(connectedNetworkAdapter = currConnectedNetworkAdapter);
+    }
+    if (!Objects.equals(currBlockingNetworkAdapter, blockingNetworkAdapter)) {
+      guiListener.setBlockingNetworkAdapter(blockingNetworkAdapter = currBlockingNetworkAdapter);
     }
   }
 
-  private static void bindToNetworkAdapter() {
-    GuiListener guiListener = networkSettingsListener;
-    String adapter = guiListener.getNetworkAdapter(), addresses = (adapter == null ? null : NetworkAdapters.addresses(adapter));
-    boolean isRequired = adapter != null && guiListener.isNetworkAdapterRequired(), isConnected = adapter == null || addresses != null;
+  private static void bindAzureus(String addresses, boolean isRequired, boolean isConnected) {
     String bindIp = (addresses != null ? addresses : (isRequired ? LOOPBACK_ADDRESS : ""));
+    String prevBindIp = COConfigurationManager.getStringParameter("Bind IP", "");
     // Bind first, then enforce, so that BiglyBT never enforces the previous (or no) binding
-    if (!bindIp.equals(COConfigurationManager.getStringParameter("Bind IP", ""))) {
+    if (!bindIp.equals(prevBindIp)) {
       COConfigurationManager.setParameter("Bind IP", bindIp);
     }
     COConfigurationManager.setParameter("Enforce Bind IP", isRequired);
-    if (isRequired && !isConnected && !Boolean.FALSE.equals(wasNetworkAdapterConnected)) {
-      try {
-        guiListener.timedMsg(Str.str("networkAdapterNotConnected", adapter));
-      } catch (Exception e) {
-        if (Debug.DEBUG) {
-          Debug.print(e);
-        }
+    // Once the kill switch stops blocking downloads (such as when the VPN connects), they're resumed at the first checks at least RESUME_DELAYS seconds later.
+    // Not at once: BiglyBT rebinds its connections to the adapter on other threads, which takes about a second, and a check can come sooner than the usual 5
+    // seconds (when the user changes a network setting). Then twice more, because DNS can still fail for several seconds after a network connects (and Java
+    // remembers a failed lookup for 10 seconds), and BiglyBT then waits 15 minutes before it tries that tracker again. Not before BiglyBT has started, as the
+    // VPN can connect while it starts, and only a started BiglyBT can resume its downloads and DHT; the times that have passed by then are skipped. The same
+    // when the adapter's address changes, as when the VPN reconnects between two checks: BiglyBT's tries failed meanwhile too.
+    if (isRequired && !isConnected) {
+      numResumesDone = RESUME_DELAYS.length;
+    } else if (Boolean.FALSE.equals(wasNetworkAdapterConnected) || (addresses != null && !addresses.equals(prevBindIp) && !prevBindIp.isEmpty()
+            && !prevBindIp.equals(LOOPBACK_ADDRESS))) {
+      numResumesDone = 0;
+      unblockTime = System.nanoTime();
+    } else if (numResumesDone < RESUME_DELAYS.length) {
+      long unblockedSecs = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - unblockTime);
+      Core currCore = core;
+      if (unblockedSecs >= RESUME_DELAYS[numResumesDone] && currCore != null && currCore.isStarted()) {
+        do {
+          numResumesDone++;
+        } while (numResumesDone < RESUME_DELAYS.length && unblockedSecs >= RESUME_DELAYS[numResumesDone]);
+        Worker.submit(() -> resumeDownloads(currCore));
       }
     }
-    wasNetworkAdapterConnected = (isRequired ? isConnected : null); // So that turning the kill switch on while the adapter isn't connected says so too
+    wasNetworkAdapterConnected = (isRequired ? isConnected : null); // False while downloads are blocked
     if (Debug.DEBUG) {
       Debug.println("Bind IP: '" + bindIp + "', enforce: " + isRequired);
+    }
+  }
+
+  // Makes downloads that have no peers look for them again at once. Otherwise downloads that the kill switch blocked could wait long after the VPN connects:
+  // while nothing could connect, BiglyBT waited longer and longer between its tries (up to 30 minutes for a tracker), and it checks if the DHT needs reseeding
+  // every 10 minutes.
+  private static void resumeDownloads(Core currCore) {
+    if (Debug.DEBUG) {
+      Debug.println("Resuming downloads");
+    }
+    forgetFailedHostLookups();
+    for (DownloadManager download : currCore.getGlobalManager().getDownloadManagers()) {
+      // Only a running download has a tracker client, and it announces on BiglyBT's tracker timer thread. Not requestTrackerAnnounce(true): for each stopped
+      // download (BiglyBT keeps every playlist item's), it would ask the trackers for stats on this thread, one after another, before the DHT is resumed.
+      TRTrackerAnnouncer trackerClient = download.getTrackerClient();
+      if (trackerClient != null && download.getNbSeeds() + download.getNbPeers() == 0) {
+        trackerClient.update(true);
+      }
+    }
+    PluginInterface dhtPluginInterface = currCore.getPluginManager().getPluginInterfaceByClass(DHTPlugin.class);
+    if (dhtPluginInterface != null && isReseedingDht.compareAndSet(false, true)) { // Not twice at once: reseeding takes about 15 seconds
+      try {
+        for (DHTInterface dht : ((DHTPlugin) dhtPluginInterface.getPlugin()).getDHTInterfaces()) {
+          if (dht instanceof DHTPluginImpl) {
+            ((DHTPluginImpl) dht).checkForReSeed(false); // Only reseeds if it has too few live contacts
+          }
+        }
+      } finally {
+        isReseedingDht.set(false);
+      }
+    }
+    PluginInterface dhtTrackerPluginInterface = currCore.getPluginManager().getPluginInterfaceByClass(DHTTrackerPlugin.class);
+    if (dhtTrackerPluginInterface != null) {
+      ((DHTTrackerPlugin) dhtTrackerPluginInterface.getPlugin()).announceAll();
+    }
+  }
+
+  // While the kill switch binds BiglyBT's connections to the adapter, BiglyBT looks up the trackers' hosts itself (UrlUtils.getAllByName), and it remembers a
+  // failed lookup for 120 to 140 seconds. Lookups fail while the network is down or a VPN app blocks DNS until it connects, so the trackers would still be
+  // unknown hosts for up to 140 seconds after the VPN connects.
+  @SuppressWarnings("unchecked")
+  private static void forgetFailedHostLookups() {
+    try {
+      Field addressCacheField = UrlUtils.class.getDeclaredField("url_address_cache");
+      addressCacheField.setAccessible(true);
+      Map<String, Object[]> addressCache = (Map<String, Object[]>) addressCacheField.get(null);
+      synchronized (addressCache) { // BiglyBT's lock for it
+        addressCache.values().removeIf(timeAndAddresses -> timeAndAddresses[1] == null); // No addresses: the lookup failed
+      }
+    } catch (Exception e) {
+      if (Debug.DEBUG) {
+        Debug.print(e);
+      }
     }
   }
 

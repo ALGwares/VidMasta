@@ -422,6 +422,26 @@ public class UI {
     return new ImageIcon(Constant.PROGRAM_DIR + name);
   }
 
+  // The icon with empty space under it. A label centers its text on its icon, so the text sits half that space lower beside it.
+  public static Icon withSpaceBelow(Icon icon, int space) {
+    return new Icon() {
+      @Override
+      public void paintIcon(Component c, Graphics g, int x, int y) {
+        icon.paintIcon(c, g, x, y);
+      }
+
+      @Override
+      public int getIconWidth() {
+        return icon.getIconWidth();
+      }
+
+      @Override
+      public int getIconHeight() {
+        return icon.getIconHeight() + space;
+      }
+    };
+  }
+
   public static void setIcon(AbstractButton button, String name) {
     button.setIcon(icon(name + ".png"));
   }
@@ -610,6 +630,10 @@ public class UI {
 
   public static void deiconify(Frame frame) {
     frame.setExtendedState(frame.getExtendedState() & ~Frame.ICONIFIED);
+  }
+
+  public static boolean isShowing(Component component) {
+    return component.isShowing() && (!(component instanceof Frame) || (((Frame) component).getExtendedState() & Frame.ICONIFIED) != Frame.ICONIFIED);
   }
 
   public static void addHyperlinkListener(final JEditorPane editorPane, final HyperlinkListener hyperlinkListener) {
@@ -1105,7 +1129,7 @@ public class UI {
       wait(new Callable<Boolean>() {
         @Override
         public Boolean call() {
-          return parent.isShowing() && (!(parent instanceof Frame) || (((Frame) parent).getExtendedState() & Frame.ICONIFIED) != Frame.ICONIFIED);
+          return isShowing(parent);
         }
       });
       if (parentChild == null) {

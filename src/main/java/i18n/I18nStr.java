@@ -70,6 +70,12 @@ public class I18nStr {
     return decimalFormat;
   }
 
+  // How long to show a message: 1 s to notice it, plus 70 ms per character to read it (subtitles' 150 words per minute, counted in characters to suit
+  // languages without spaces between words, such as Thai), and at least 2 s
+  public static long readingMillis(String msg) {
+    return Math.max(2000L, 1000L + 70L * msg.length());
+  }
+
   protected I18nStr() {
   }
 }

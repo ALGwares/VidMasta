@@ -132,6 +132,7 @@ public class Main implements WorkerListener {
     final GUI gui = (GUI) main.gui;
     Connection.init(gui, main::areWorkersDone);
     StreamingTorrentUtil.init(gui, main);
+    Magnet.startNetworkAdapterMonitor(gui);
 
     for (int i = 0; i < Str.MAX_SUBDIRECTORIES; i++) {
       IO.fileOp(Constant.CACHE_DIR + i, IO.MK_DIR);
@@ -469,9 +470,6 @@ public class Main implements WorkerListener {
   @Override
   public void torrentSearchStarted(ContentType contentType, int row, Video video, VideoStrExportListener strExportListener) {
     if (isTorrentSearchDone()) {
-      if (strExportListener == null && gui.canDownloadWithPlaylist()) { // Other downloaders don't use BiglyBT, so the kill switch doesn't block them
-        Magnet.warnIfNetworkAdapterNotConnected(gui);
-      }
       Magnet.startAzureus(gui);
       startPrefetcher(torrentFinder = new VideoFinder(gui, contentType, row, video, strExportListener));
       torrentFinder.execute();
@@ -480,9 +478,6 @@ public class Main implements WorkerListener {
 
   @Override
   public Future<?> torrentSearchStarted(Video video) {
-    if (gui.canDownloadWithPlaylist()) {
-      Magnet.warnIfNetworkAdapterNotConnected(gui);
-    }
     Magnet.startAzureus(gui);
     AbstractWorker<?> videoFinder = new VideoFinder(gui, ContentType.DOWNLOAD1, -1, video, null);
     videoFinder.execute();
@@ -551,7 +546,6 @@ public class Main implements WorkerListener {
 
   // The playlist needs BiglyBT to have started, which takes a while the first time
   private void playWhenAzureusStarts(Runnable play) {
-    Magnet.warnIfNetworkAdapterNotConnected(gui);
     Magnet.startAzureus(gui);
     Worker.submit(() -> {
       try {
@@ -573,7 +567,6 @@ public class Main implements WorkerListener {
   @Override
   public void reloadGroup(PlaylistItem playlistItem) {
     if (isWorkDone(streamingTorrentReloader)) {
-      Magnet.warnIfNetworkAdapterNotConnected(gui);
       (streamingTorrentReloader = StreamingTorrentUtil.torrentReloader(playlistItem)).execute();
     }
   }

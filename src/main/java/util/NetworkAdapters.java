@@ -4,6 +4,7 @@ import debug.Debug;
 import java.io.File;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
+import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -13,7 +14,6 @@ import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.StringJoiner;
 import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -36,7 +36,7 @@ public class NetworkAdapters {
     List<NetworkInterface> networkInterfaces;
     try {
       networkInterfaces = networkInterfaces();
-    } catch (Exception e) {
+    } catch (Throwable e) { // Also an error, which Java 8 throws on Windows when listing the adapters fails (such as while they change)
       if (Debug.DEBUG) {
         Debug.print(e);
       }
@@ -55,21 +55,15 @@ public class NetworkAdapters {
         if (name == null || adapter.isLoopback() || isFilter(name, names)) {
           continue;
         }
-        boolean isUp = adapter.isUp(), hasAddress = false;
-        List<String> addresses = new ArrayList<String>(4);
-        for (InetAddress address : Collections.list(adapter.getInetAddresses())) {
-          hasAddress = true;
-          if (isUp && isUsable(address)) {
-            addresses.add(host(address));
-          }
-        }
+        boolean isUp = adapter.isUp(), hasAddress = adapter.getInetAddresses().hasMoreElements();
+        List<String> addresses = connectedAddresses(adapter, isUp);
         byte[] hardwareAddress = adapter.getHardwareAddress();
         // An adapter that's up without any address (such as one of Windows' WAN miniports) isn't one that connects
         if ((!addresses.isEmpty() || (hardwareAddress != null && hardwareAddress.length == 6 && (hasAddress || !isUp))) && (!adapters.containsKey(name)
                 || adapters.get(name).isEmpty())) {
           adapters.put(name, addresses);
         }
-      } catch (Exception e) {
+      } catch (Throwable e) { // Also an error, which Java 8's isUp() and isPointToPoint() throw on Windows when Windows fails to list the adapters
         if (Debug.DEBUG) {
           Debug.print(e);
         }
@@ -127,22 +121,32 @@ public class NetworkAdapters {
   // The adapter's usable addresses, separated by semicolons, or null if it isn't connected
   private static String connectedAddresses(NetworkInterface adapter) {
     try {
-      if (!adapter.isUp()) {
-        return null;
-      }
-      StringJoiner addresses = new StringJoiner(";");
-      for (InetAddress address : Collections.list(adapter.getInetAddresses())) {
-        if (isUsable(address)) {
-          addresses.add(host(address));
-        }
-      }
-      return addresses.length() == 0 ? null : addresses.toString();
+      List<String> addresses = connectedAddresses(adapter, adapter.isUp());
+      return addresses.isEmpty() ? null : String.join(";", addresses);
     } catch (Exception e) {
       if (Debug.DEBUG) {
         Debug.print(e);
       }
       return null;
     }
+  }
+
+  // The adapter's usable addresses, or none if it isn't connected. isUp is adapter.isUp(), which isn't enough on Windows: on Windows 7, Java 21 and later
+  // say that a connected VPN or dial-up connection (such as an IKEv2 VPN's) isn't up, because they take the adapter's status from GetIfEntry2, where it
+  // isn't (Java 8 takes it from GetAdaptersAddresses, where it is). Such an adapter is point-to-point without a hardware address, and Windows only makes it
+  // (named after the connection) while the connection is connected, so it's connected if it has an address. An adapter with a hardware address can keep
+  // its address while it's disconnected (such as an Ethernet adapter without its cable).
+  private static List<String> connectedAddresses(NetworkInterface adapter, boolean isUp) throws SocketException {
+    List<String> addresses = new ArrayList<String>(4);
+    for (InetAddress address : Collections.list(adapter.getInetAddresses())) {
+      if (isUsable(address)) {
+        addresses.add(host(address));
+      }
+    }
+    if (!isUp && !(Constant.WINDOWS && !addresses.isEmpty() && adapter.isPointToPoint() && !hasHardwareAddress(adapter))) {
+      addresses.clear();
+    }
+    return addresses;
   }
 
   private static boolean hasHardwareAddress(NetworkInterface adapter) {

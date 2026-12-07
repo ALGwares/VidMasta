@@ -6,10 +6,11 @@ import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import listener.ContentType;
 import listener.DomainType;
 import listener.GuiListener;
@@ -34,7 +35,7 @@ public class SubtitleFinder extends Worker {
   private final boolean foreground, firstMatch;
   private VideoStrExportListener strExportListener;
   private String subtitleLink, prevUrl;
-  private static final Map<Long, String> cache = new HashMap<Long, String>(8);
+  private static final Map<Long, String> cache = new ConcurrentHashMap<Long, String>(8); // Searches can run at the same time (such as from the playlist)
 
   public SubtitleFinder(GuiListener guiListener, boolean foreground, String format, String languageID, Video video, boolean firstMatch,
           VideoStrExportListener strExportListener) {
@@ -148,8 +149,10 @@ public class SubtitleFinder extends Worker {
   }
 
   private boolean resultMatches(String result) {
-    if (isTVShow) {
-      return true; // TV show's episode imdb title IDs != TV show's general imdb title ID
+    // A TV show's episodes have their own imdb title IDs, so an episode search's results can't be matched by ID. But a TV show search without an episode (the
+    // fallback for a TV movie or special, which is first searched as a movie) can find any title with the same name, so its results must still match.
+    if (isTVShow && !video.season.isEmpty() && !video.episode.isEmpty()) {
+      return true;
     }
     String titleLink = Regex.firstMatch(result, 427);
     String resultID = VideoSearch.normalize(Regex.replaceAll(Regex.replaceFirst(titleLink, 428), 423));
@@ -232,9 +235,10 @@ public class SubtitleFinder extends Worker {
 
     Collections.sort(subtitles);
 
-    long subtitleName = Str.hashCode(video.id);
-    String subtitleDir = Constant.APP_DIR + subtitleName + Constant.FILE_SEPARATOR;
-    String subtitleZip = subtitleDir + subtitleName + Constant.ZIP;
+    // A folder of this search's own, so that searches for the same video at the same time (such as one from the playlist) don't overwrite or delete each
+    // other's files, in the temporary folder, which is emptied when VidMasta starts
+    String subtitleDir = Constant.TEMP_DIR + UUID.randomUUID() + Constant.FILE_SEPARATOR;
+    String subtitleZip = subtitleDir + Str.hashCode(video.id) + Constant.ZIP;
     int numSubtitles = subtitles.size(), maxNumSubtitles = Integer.parseInt(Str.get(458));
     boolean tempFirstMatch = firstMatch;
 

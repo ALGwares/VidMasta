@@ -197,6 +197,15 @@ public interface GuiListener {
     return false;
   }
 
+  // Called when that network adapter connects (with its display name) or disconnects (with null)
+  default void setConnectedNetworkAdapter(String networkAdapter) {
+  }
+
+  // Called when the VPN kill switch starts blocking downloads because that network adapter isn't connected (with its display name), and when it stops
+  // (with null)
+  default void setBlockingNetworkAdapter(String networkAdapter) {
+  }
+
   // In KB/s, or 0 for no limit
   default int getMaxDownloadSpeed() {
     return 0;

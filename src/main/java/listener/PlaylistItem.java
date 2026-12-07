@@ -33,4 +33,7 @@ public interface PlaylistItem {
   String name();
 
   boolean canBan();
+
+  // Whether it downloads a video (from a torrent file or a magnet link), rather than only searching for one (such as the next episode) or for a subtitle
+  boolean isDownload();
 }

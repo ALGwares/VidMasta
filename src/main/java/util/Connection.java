@@ -31,14 +31,16 @@ import java.net.Proxy;
 import java.net.Proxy.Type;
 import java.net.URI;
 import java.net.URL;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.Statement;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -63,6 +65,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
@@ -1135,12 +1138,12 @@ public class Connection {
                         response.toString(), 942) + '\'' : ("HTTP " + responseCode)) + ' ' + url + " (standalone web browser)");
               }
 
-              String cookieSql = " FROM moz_cookies WHERE LOWER(host) LIKE '%" + Regex.replaceFirst((new URL(url)).getHost().toLowerCase(Locale.ENGLISH),
-                      "\\Awww\\.", "") + "%'";
+              String host = (new URL(url)).getHost(), baseHost = Regex.replaceFirst(host.toLowerCase(Locale.ENGLISH), "\\Awww\\.", "");
               if (WEB_BROWSER_COOKIE_DB.exists()) {
-                try (java.sql.Connection cookiesDbConnection = DriverManager.getConnection("jdbc:sqlite:" + WEB_BROWSER_COOKIE_DB.getPath());
-                        Statement statement = cookiesDbConnection.createStatement()) {
-                  statement.executeUpdate("DELETE" + cookieSql);
+                try (java.sql.Connection cookieDb = DriverManager.getConnection("jdbc:sqlite:" + WEB_BROWSER_COOKIE_DB.getPath());
+                        PreparedStatement statement = cookieDb.prepareStatement("DELETE FROM moz_cookies WHERE " + WEBSITE_COOKIE_CONDITION)) {
+                  setWebsiteCookieCondition(statement, baseHost);
+                  statement.executeUpdate();
                 } catch (Exception e) {
                   if (Debug.DEBUG) {
                     Debug.print(e);
@@ -1155,60 +1158,100 @@ public class Connection {
                 Collections.addAll(args, Regex.split(headless ? 938 : 945, Constant.SEPARATOR1));
                 Collections.addAll(args, Str.get(939), WEB_BROWSER_PROFILE.getPath());
                 Collections.addAll(args, Str.get(940), url);
+                ProcessBuilder firefoxStarter = (new ProcessBuilder(args)).redirectErrorStream(true);
+                // Only remote control, which websites can detect, or the web browser's log can tell another program that a page has loaded, so the log's
+                // PageLoad module is on: it has a line for each document's load event. Without a log file, each web browser process (including one started by
+                // Windows' launcher process) writes it to the standard error that it inherits.
+                Map<String, String> environment = firefoxStarter.environment();
+                environment.put("MOZ_LOG", "PageLoad:4");
+                environment.remove("MOZ_LOG_FILE");
+                environment.remove("NSPR_LOG_FILE");
+                AtomicBoolean isLogged = new AtomicBoolean(), isPageLoaded = new AtomicBoolean(), isClosed = new AtomicBoolean();
                 checkNotShuttingDown();
-                Process firefox = (new ProcessBuilder(args)).redirectErrorStream(true).start();
+                long startTime = System.nanoTime(); // A monotonic time, unlike the wall clock, which can be corrected backwards
+                Process firefox = firefoxStarter.start();
                 try {
-                  checkNotShuttingDown(); // The shutdown hook could have missed this process
-                  final AtomicInteger timer = new AtomicInteger();
-                  int prevCookieCount = -1;
-                  for (int timeout = Integer.parseInt(Str.get(headless ? 943 : 947)); timer.get() < timeout; timer.incrementAndGet()) {
-                    Thread.sleep(1_000);
-                    if (!WEB_BROWSER_COOKIE_DB.exists()) {
-                      continue;
-                    }
-                    try (java.sql.Connection cookiesDbConnection = DriverManager.getConnection("jdbc:sqlite:" + WEB_BROWSER_COOKIE_DB.getPath());
-                            Statement statement = cookiesDbConnection.createStatement()) {
-                      ResultSet results = statement.executeQuery("SELECT count(*)" + cookieSql);
-                      while (results.next()) {
-                        int cookieCount = results.getInt(1);
-                        if (cookieCount != prevCookieCount) {
-                          if (cookieCount > 0) {
-                            timeout = Integer.parseInt(Str.get(944));
-                          }
-                          timer.set(0);
+                  Thread outputReader = new Thread(() -> {
+                    try (BufferedReader output = new BufferedReader(new InputStreamReader(firefox.getInputStream(), StandardCharsets.UTF_8))) {
+                      for (String line; (line = output.readLine()) != null;) {
+                        if (!line.contains("PageLoad")) {
+                          continue;
                         }
-                        prevCookieCount = cookieCount;
+                        isLogged.set(true);
+                        // A page that fails to load has no load event line, but its error page's URL includes the page's URL
+                        String pageUrl = Regex.firstMatch(line, "(?<=\\bDocument )\\S++(?= loaded after \\d)|(?<=\\bfor URL )about:\\w+error\\?\\S++");
+                        if (!pageUrl.isEmpty() && isOnWebsite(pageUrl, baseHost) && !isPageLoaded.getAndSet(true) && Debug.DEBUG) {
+                          Debug.println("standalone web browser loaded " + pageUrl + " after " + TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - startTime)
+                                  + "s");
+                        }
                       }
-                    } catch (Exception e) {
-                      if (Debug.DEBUG) {
-                        Debug.print(e);
+                    } catch (IOException e) {/* Such as when the web browser is stopped, which closes this stream on Mac and Linux */ } finally {
+                      isClosed.set(true); // Every process that had this stream has exited
+                    }
+                  }, "standalone web browser output reader");
+                  outputReader.setDaemon(true);
+                  outputReader.start(); // Inside the try, so that the web browser is still stopped if the thread can't start
+                  checkNotShuttingDown(); // The shutdown hook could have missed this process
+                  // The web browser can take a while to start (longer with a new profile), so the time that the website's check has to set its cookies only
+                  // starts once the page has loaded, or a cookie is set, or the web browser's page load timeout has passed. The check is done once its cookies
+                  // (not others, which can be the page's own) stop changing, or the web browser has closed. Its output ending shows that only if its log came
+                  // through: on Windows, the launcher process restarts a visible web browser started with admin rights without them, through Windows Explorer,
+                  // so then the output ends with the launcher process, and the time just starts. Even if the cookies keep changing (such as when a check that
+                  // fails keeps retrying), the run ends once it has lasted as long as one can without that: the page load timeout, the time for the check, and
+                  // one wait for the cookies to stop changing.
+                  long pageLoadEndTime = startTime + webBrowserPageLoadTimeout(url).toNanos();
+                  int timeout = Integer.parseInt(Str.get(headless ? 943 : 947)), cookieTimeout = Integer.parseInt(Str.get(944));
+                  long endTime = pageLoadEndTime + TimeUnit.SECONDS.toNanos(timeout + cookieTimeout);
+                  Map<String, String> prevCookies = Collections.emptyMap();
+                  String prevError = "";
+                  int timer = 0;
+                  while (timer < timeout && !(isClosed.get() && isLogged.get()) && System.nanoTime() - endTime < 0) {
+                    Thread.sleep(1_000);
+                    Map<String, String> cookies = null;
+                    if (WEB_BROWSER_COOKIE_DB.exists()) {
+                      try {
+                        cookies = standaloneWebBrowserCookies(baseHost);
+                        // A cookie set again with only a later expiration date hasn't changed: pages can do that whenever they like
+                        cookies.replaceAll((name, cookie) -> Regex.replaceFirst(cookie, "; expires=[^;]++", ""));
+                      } catch (Exception e) { // Such as before the web browser has created its tables, so it's tried again
+                        if (Debug.DEBUG && !e.toString().equals(prevError)) {
+                          Debug.print(e);
+                        }
+                        prevError = e.toString();
                       }
-                      Thread.sleep((timeout - (timer.get() + 1)) * 1_000);
-                      break;
+                    }
+                    if (cookies != null && !cookies.equals(prevCookies)) {
+                      if (!cookies.isEmpty()) {
+                        timeout = cookieTimeout;
+                      }
+                      prevCookies = cookies;
+                      timer = 0;
+                    } else if (isPageLoaded.get() || !prevCookies.isEmpty() || isClosed.get() || System.nanoTime() - pageLoadEndTime >= 0) {
+                      timer++;
+                    }
+                  }
+                  if (Debug.DEBUG) {
+                    if (isClosed.get()) {
+                      Debug.println(isLogged.get() ? "standalone web browser closed" : "standalone web browser's log didn't come through");
+                    } else if (System.nanoTime() - endTime >= 0) {
+                      Debug.println("standalone web browser's time is up");
                     }
                   }
                 } finally {
                   stopStandaloneWebBrowser(firefox, firefoxBinary);
                 }
 
-                try (java.sql.Connection cookiesDbConnection = DriverManager.getConnection("jdbc:sqlite:" + WEB_BROWSER_COOKIE_DB.getPath());
-                        Statement statement = cookiesDbConnection.createStatement()) {
-                  boolean removeHost = false;
-                  ResultSet results = statement.executeQuery("SELECT name, value, expiry, path, host" + cookieSql);
-                  while (results.next()) {
-                    if (Regex.isMatch(results.getString("name"), 941)) {
-                      webBrowserCookies.put(results.getString("host") + ' ' + results.getString("name"), results.getString("name") + "=" + results.getString(
-                              "value") + "; expires=" + Instant.ofEpochSecond(Long.parseLong(results.getString("expiry"))).atZone(ZoneId.of("GMT")).format(
-                                      DateTimeFormatter.RFC_1123_DATE_TIME) + "; path=" + results.getString("path") + "; domain=" + results.getString("host"));
-                      removeHost = true;
+                if (WEB_BROWSER_COOKIE_DB.exists()) {
+                  try {
+                    Map<String, String> cookies = standaloneWebBrowserCookies(baseHost);
+                    if (!cookies.isEmpty()) {
+                      webBrowserCookies.putAll(cookies);
+                      webBrowserHosts.remove(host);
                     }
-                  }
-                  if (removeHost) {
-                    webBrowserHosts.remove((new URL(url)).getHost());
-                  }
-                } catch (Exception e) {
-                  if (Debug.DEBUG) {
-                    Debug.print(e);
+                  } catch (Exception e) {
+                    if (Debug.DEBUG) {
+                      Debug.print(e);
+                    }
                   }
                 }
                 if (Thread.interrupted()) { // Stopping the standalone web browser only keeps a cancellation pending, so don't go on to a visible run
@@ -1424,12 +1467,17 @@ public class Connection {
     });
   }
 
+  // How long the web browser waits for the URL's page to load
+  private static Duration webBrowserPageLoadTimeout(String url) throws IOException {
+    return Duration.ofSeconds(shortTimeoutUrls.getIfPresent((new URL(url)).getHost()) == null ? (guiListener.getTimeout() + 45) : 45);
+  }
+
   // Runs a task with the web browser. Page loads share the web browser by loading in separate windows, while requests that drive the web browser themselves
   // get exclusive use of it in its main window (whose DevTools session the request and response listeners use). The web browser is restarted if it's
   // deadWebBrowser, unless that's already been done. showStatus is whether the request shows its status, such as while it waits for the web browser to start.
   private static String useWebBrowser(String url, Proxy proxy, WebBrowserRequest request, FirefoxDriver deadWebBrowser,
           AtomicReference<FirefoxDriver> webBrowserUsed, boolean showStatus, ThrowingFunction<WebBrowserWindow, String> task) throws Exception {
-    Duration pageLoadTimeout = Duration.ofSeconds(shortTimeoutUrls.getIfPresent((new URL(url)).getHost()) == null ? (guiListener.getTimeout() + 45) : 45);
+    Duration pageLoadTimeout = webBrowserPageLoadTimeout(url);
     Lock readLock = webBrowserLock.readLock(), writeLock = webBrowserLock.writeLock(), lock = null;
     try {
       FirefoxDriver driver = null;
@@ -1537,6 +1585,50 @@ public class Connection {
     webBrowserProxy = proxy;
     webBrowserSleep.run();
     return driver;
+  }
+
+  // Whether a page that the web browser loaded is on the website with that base host (its host without www.) or a subdomain of it, rather than a page whose
+  // URL just mentions it (as a redirect's can). For an error page (about:neterror?e=...&u=<URL>&...), the page that failed to load.
+  private static boolean isOnWebsite(String url, String baseHost) {
+    try {
+      String host = (new URL(url.startsWith("about:") ? URLDecoder.decode(Regex.firstMatch(url, "(?<=[?&]u=)[^&]++"), "UTF-8") : url)).getHost()
+              .toLowerCase(Locale.ENGLISH);
+      return host.equals(baseHost) || host.endsWith('.' + baseHost);
+    } catch (Exception e) { // Such as for a URL without a host
+      return false;
+    }
+  }
+
+  // An SQL condition for the standalone web browser's cookies of a website and its subdomains (set its parameters with setWebsiteCookieCondition()): their
+  // host is the website's base host (its host without www.), or ends with a dot and the base host (a domain cookie's host starts with a dot). Not the base
+  // host anywhere in the host, which other websites' hosts can have (example.com is in notexample.com and in example.com.other.net).
+  private static final String WEBSITE_COOKIE_CONDITION = "LOWER(host) = ? OR LOWER(host) LIKE ? ESCAPE '\\'";
+
+  private static void setWebsiteCookieCondition(PreparedStatement statement, String baseHost) throws SQLException {
+    statement.setString(1, baseHost);
+    statement.setString(2, "%." + baseHost.replaceAll("[\\\\%_]", "\\\\$0")); // The pattern's wildcard characters in the host match only themselves
+  }
+
+  // Reads the standalone web browser's cookies for the website with that base host (its host without www.) and its subdomains, whose names Str 941 matches
+  // (the cookies that websites' checks set), as webBrowserCookies entries. The web browser saves cookies that have an expiration date, as these do, while it
+  // runs.
+  private static Map<String, String> standaloneWebBrowserCookies(String baseHost) throws Exception {
+    Map<String, String> cookies = new TreeMap<>();
+    try (java.sql.Connection cookieDb = DriverManager.getConnection("jdbc:sqlite:" + WEB_BROWSER_COOKIE_DB.getPath());
+            PreparedStatement statement = cookieDb.prepareStatement("SELECT name, value, expiry, path, host FROM moz_cookies WHERE "
+                    + WEBSITE_COOKIE_CONDITION)) {
+      setWebsiteCookieCondition(statement, baseHost);
+      try (ResultSet results = statement.executeQuery()) {
+        while (results.next()) {
+          String name = results.getString("name"), host = results.getString("host");
+          if (Regex.isMatch(name, 941)) {
+            cookies.put(host + ' ' + name, name + "=" + results.getString("value") + "; expires=" + Instant.ofEpochSecond(results.getLong("expiry")).atZone(
+                    ZoneId.of("GMT")).format(DateTimeFormatter.RFC_1123_DATE_TIME) + "; path=" + results.getString("path") + "; domain=" + host);
+          }
+        }
+      }
+    }
+    return cookies;
   }
 
   // Stops the standalone web browser. On Windows, its process can be a launcher that starts the actual web browser in another process and exits, so this also
@@ -2426,7 +2518,7 @@ public class Connection {
           String msg = Str.str("updateError") + ' ' + ThrowableUtil.toString(e);
           setStatusBar(msg);
           try {
-            Thread.sleep(Regex.split(msg, " ").length * 400L);
+            Thread.sleep(Str.readingMillis(msg));
           } catch (InterruptedException e2) {
             if (Debug.DEBUG) {
               Debug.print(e2);

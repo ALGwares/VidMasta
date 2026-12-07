@@ -185,6 +185,11 @@ public class StreamingTorrentUtil {
         public boolean canBan() {
           return false;
         }
+
+        @Override
+        public boolean isDownload() {
+          return false;
+        }
       };
       Object[] item = guiListener.makePlaylistRow(name, size(-1L), progress(-1.0, ""), playlistItem);
 
@@ -409,10 +414,38 @@ public class StreamingTorrentUtil {
     DownloadManager downloadManager;
     EnhancedDownloadManager enhancedDownloadManager;
     String savePath = guiListener.getPlaylistSaveDir();
-    File saveDir = new File(savePath.isEmpty() ? Constant.DESKTOP_DIR : savePath);
+    File saveDir = new File(savePath.isEmpty() ? Constant.desktopDir() : savePath);
+    // BiglyBT takes a save folder that doesn't exist as a single-file download's own path (and the download then fails), so the folder is made first. It can be
+    // missing when it was deleted or renamed, when its drive isn't connected, or when a new folder's name was typed in the save folder chooser. Not for a
+    // folder that exists: on Java 8, Files.createDirectories fails for a folder that is a symbolic link.
+    if (!saveDir.isDirectory()) {
+      try {
+        Files.createDirectories(saveDir.toPath());
+      } catch (IOException e) {
+        // Not e as the cause: the error shows the root cause's message, which can be just a path
+        throw new IOException("can't make the save folder (" + e + ')');
+      }
+    }
     synchronized (lock) {
-      if ((downloadManager = globalManager.addDownloadManager(playlistItem.torrent.getPath(), saveDir.getPath())) == null
-              || (enhancedDownloadManager = DownloadManagerEnhancer.getSingleton().getEnhancedDownload(downloadManager)) == null) {
+      downloadManager = globalManager.addDownloadManager(playlistItem.torrent.getPath(), saveDir.getPath());
+      TOTorrent torrent;
+      File dataFile;
+      // A single-file download that was added while the save folder was missing (by versions that didn't make it first) can have a folder as its file, so it
+      // can never start, and BiglyBT keeps it. It's added again, and the folder is deleted if it's empty (as BiglyBT made it), unless it's the save folder
+      // itself, which BiglyBT would then take as the file's path again. A download whose torrent file BiglyBT couldn't read has no torrent, and fails below.
+      if (downloadManager != null && (torrent = downloadManager.getTorrent()) != null && torrent.isSimpleTorrent()
+              && (dataFile = downloadManager.getAbsoluteSaveLocation()).isDirectory()) {
+        if (Debug.DEBUG) {
+          Debug.println("Adding again " + downloadManager.getDisplayName() + ", which has a folder as its file: " + dataFile);
+        }
+        boolean isSaveDir = dataFile.getCanonicalFile().equals(saveDir.getCanonicalFile());
+        globalManager.removeDownloadManager(downloadManager);
+        if (!isSaveDir) {
+          IO.fileOp(dataFile, IO.RM_FILE);
+        }
+        downloadManager = globalManager.addDownloadManager(playlistItem.torrent.getPath(), saveDir.getPath());
+      }
+      if (downloadManager == null || (enhancedDownloadManager = DownloadManagerEnhancer.getSingleton().getEnhancedDownload(downloadManager)) == null) {
         throw new Exception("null download manager");
       }
     }
@@ -851,9 +884,7 @@ public class StreamingTorrentUtil {
         return;
       }
 
-      String savePath;
-      final File file = (item == null ? new File((savePath = guiListener.getPlaylistSaveDir()).isEmpty() ? Constant.DESKTOP_DIR : savePath, uri)
-              : item.getFile(false));
+      final File file = file();
       if (!file.exists()) {
         guiListener.playlistError(Str.str("openFailure", name));
         return;
@@ -871,6 +902,23 @@ public class StreamingTorrentUtil {
           }
         }
       }).execute();
+    }
+
+    private File file() {
+      DiskManagerFileInfo fileInfo = item;
+      if (fileInfo != null) {
+        return fileInfo.getFile(false);
+      }
+
+      // Not played since VidMasta started, so it's looked for where playing it saves it
+      String savePath = guiListener.getPlaylistSaveDir();
+      File file = new File(savePath.isEmpty() ? Constant.desktopDir() : savePath, uri), oldFile;
+      // Older versions saved to Desktop in the home folder when no save folder was chosen, and that isn't always the desktop folder
+      if (savePath.isEmpty() && !file.exists() && !Constant.HOME_DIR.isEmpty()
+              && (oldFile = new File(Constant.HOME_DIR + Constant.FILE_SEPARATOR + "Desktop", uri)).exists()) {
+        return oldFile;
+      }
+      return file;
     }
 
     @Override
@@ -922,6 +970,11 @@ public class StreamingTorrentUtil {
 
     @Override
     public boolean canBan() {
+      return true;
+    }
+
+    @Override
+    public boolean isDownload() {
       return true;
     }
 

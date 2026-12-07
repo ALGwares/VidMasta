@@ -1,6 +1,25 @@
 VIDMASTA CHANGELOG
 ------------------
 
+2026.12.06   | VidMasta 31.4
+
+CHANGE: CORE | Improved security by refusing downloaded zip files (such as subtitles) that would put files outside their folder
+CHANGE: CORE | Fixed downloads blocked by the network adapter kill switch taking up to 30 minutes to continue after the VPN connects or reconnects
+CHANGE: CORE | Fixed playlist items failing when the playlist's save folder does not exist
+CHANGE: CORE | Fixed playlist items being saved outside the desktop when no save folder is set and the desktop was moved (such as by OneDrive) or isn't named Desktop
+CHANGE: CORE | Fixed connectivity issues with websites that check web browsers, especially when the computer is busy
+CHANGE: CORE | Fixed the network adapter kill switch blocking downloads while some VPNs (such as IKEv2 VPNs) are connected, with Java 21 or later
+CHANGE: CORE | Fixed downloads sometimes staying blocked by the network adapter kill switch until restart after the VPN connects or reconnects, with Java 8 on Windows
+CHANGE: CORE | Fixed subtitle searches for TV movies and specials sometimes finding the subtitle of another title with the same name
+CHANGE: CORE | Fixed subtitle searches for the same title at the same time (such as from the playlist) sometimes failing or finding a different subtitle
+CHANGE: UI   | Updated the playlist play button's tooltip to show when the VPN is connected, with IP filtering on its own line
+CHANGE: UI   | Replaced the temporary message about downloads blocked by the network adapter kill switch with a message in the playlist that stays while they are blocked
+CHANGE: UI   | Fixed temporary messages not being centered on the screen while VidMasta is minimized
+CHANGE: UI   | Fixed temporary messages disappearing too quickly to fully read
+
+
+
+
 2026.11.30   | VidMasta 31.3
 
 CHANGE: CORE | Reduced memory use and loading time of IP filtering, and added a warning when IP filtering cannot be fully loaded

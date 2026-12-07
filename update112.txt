@@ -1,4 +1,4 @@
-458
+459
 https://www.google.com/search?q=
 https://search.brave.com/search?q=
 https://www.ecosia.org/search?q=
@@ -940,7 +940,7 @@ true
 -headless:::-new-instance:::-private:::--allow-downgrade
 -profile
 -new-tab
-(?i)((aws\-waf\-token)|(cf_)|(techaro\.lol\-anubis)|(__Secure\-((session)|(token))#brave\-search\-captcha)).*
+(?i)((aws\-waf\-token)|(cf_(?!chl_))|(techaro\.lol\-anubis(?!\-cookie\-))|(within\.website\-x\-cmd\-anubis\-auth)|(__Secure\-((session)|(token))#brave\-search\-captcha)).*
 (?i)((Enable JavaScript and then reload the page)|(Enable JavaScript and cookies to continue)|(Failed to calculate challenge)|(Performing security verification)|(You are being redirected)|(if you are not redirected within)|(please enable javascript on your web browser)|(your browser does not seem to have JavaScript enabled))
 20
 10

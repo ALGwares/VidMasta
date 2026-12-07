@@ -237,6 +237,7 @@ public class IO {
       zf = new ZipFile(zipFile);
       Enumeration<? extends ZipEntry> zipEntries = zf.entries();
       Pattern fileSeparator = Pattern.compile("/");
+      String canonicalOutputDir = new File(outputDir).getCanonicalPath() + File.separator;
       while (zipEntries.hasMoreElements()) {
         ZipEntry ze = zipEntries.nextElement();
         if (ze.getSize() <= 0) {
@@ -244,6 +245,11 @@ public class IO {
         }
 
         String fileName = ze.getName();
+        // A name such as ../file would put the file outside the output folder, such as in the startup folder, which a tampered download (such as from a
+        // proxy) could use
+        if (!(new File(outputDir + fileName)).getCanonicalPath().startsWith(canonicalOutputDir)) {
+          throw new IOException("zip entry outside the output folder: " + fileName);
+        }
         String[] fileNameParts = fileSeparator.split(fileName);
         mkFile(fileNameParts, 0, fileNameParts.length - 1, outputDir.substring(0, outputDir.length() - 1));
 
