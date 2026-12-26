@@ -705,6 +705,8 @@ public class UI {
         }
       }
     });
+    // No action listener: since Java 10, Windows' AWT takes a click on the icon's message for an action whichever button clicked, and on Windows 7 a
+    // right-click on the icon while its message showed then opened the window instead of the menu (2026-12-23)
 
     MenuItem menuItem = new MenuItem();
     menuItem.addActionListener(openActionListener);
@@ -770,6 +772,16 @@ public class UI {
       WindowsUtil.addTrayIcon(trayIcon);
     } else {
       SystemTray.getSystemTray().add(trayIcon);
+    }
+  }
+
+  public static void removeFromSystemTray(TrayIcon trayIcon) {
+    try {
+      SystemTray.getSystemTray().remove(trayIcon);
+    } catch (Exception e) {
+      if (Debug.DEBUG) {
+        Debug.print(e);
+      }
     }
   }
 

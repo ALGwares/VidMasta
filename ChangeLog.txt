@@ -1,6 +1,38 @@
 VIDMASTA CHANGELOG
 ------------------
 
+2026.12.26   | VidMasta 32.0
+
+CHANGE: CORE | Reduced the time it takes to connect to websites that check web browsers
+CHANGE: CORE | Reduced connections to search engines when another search engine recently found the same movie or TV show
+CHANGE: CORE | Fixed connectivity issues with some websites that redirect, especially websites that check web browsers
+CHANGE: CORE | Fixed websites that check web browsers sometimes checking again right after their check was passed
+CHANGE: CORE | Fixed a single crashed web page causing connectivity issues with every website being loaded at the time
+CHANGE: CORE | Fixed Ban Group not applying to the same download when it is added another way, such as by dragging or pasting its download link onto the playlist
+CHANGE: CORE | Fixed searches leaving out some upcoming movies and TV shows
+CHANGE: CORE | Fixed some movies and TV shows missing from search results, especially right after start-up, when a website checks web browsers
+CHANGE: CORE | Fixed connections sometimes freezing after VidMasta has been used for a while, such as a TV show's next episode never loading in its summary
+CHANGE: CORE | Fixed connections to websites that check web browsers freezing after the computer's clock is set back
+CHANGE: CORE | Fixed connections to websites that check web browsers freezing, and searches not stopping, when the cookie database's library is slow to load
+CHANGE: CORE | Fixed high processor use that can slow down connections
+CHANGE: CORE | Fixed stopping a search sometimes causing connectivity issues with websites that check web browsers until restart, with Java 8
+CHANGE: CORE | Fixed stopping a search sometimes leaving a hidden web browser window open, using memory until restart
+CHANGE: CORE | Fixed trailers sometimes failing to play
+CHANGE: CORE | Fixed subtitle searches sometimes trying many subtitles, instead of showing that the subtitle website is experiencing technical issues, when it is down for maintenance
+CHANGE: CORE | Fixed exiting sometimes taking up to 30 seconds while a playlist item is downloading, especially while the network adapter kill switch blocks downloads
+CHANGE: UI   | Moved the web browser that opens for websites that check web browsers into VidMasta's window on Windows, with cancel and pin buttons, and with its size and each website's scroll position remembered
+CHANGE: UI   | Replaced the connection problem warning for a movie or TV show whose page no longer exists with a status bar message
+CHANGE: UI   | Reduced the time it takes VidMasta's window to show on Windows
+CHANGE: UI   | Reduced the time it takes the media player to open on Windows
+CHANGE: UI   | Added the status bar message for opening the media player to title summary text-to-speech
+CHANGE: UI   | Fixed search results freezing briefly while the first posters load
+CHANGE: UI   | Fixed the playlist's buttons not updating, and Ban Group not working, for some download links dragged or pasted onto the playlist
+CHANGE: UI   | Fixed the playlist's buttons rarely staying as if an item were still searching after its search finished
+CHANGE: UI   | Fixed the playlist's up arrow hiding the search results, and the playlist's size being lost after it was hidden by its down arrow and VidMasta restarted
+
+
+
+
 2026.12.06   | VidMasta 31.4
 
 CHANGE: CORE | Improved security by refusing downloaded zip files (such as subtitles) that would put files outside their folder

@@ -2,6 +2,9 @@ package search.download;
 
 import debug.Debug;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.util.ArrayList;
@@ -36,6 +39,8 @@ public class SubtitleFinder extends Worker {
   private VideoStrExportListener strExportListener;
   private String subtitleLink, prevUrl;
   private static final Map<Long, String> cache = new ConcurrentHashMap<Long, String>(8); // Searches can run at the same time (such as from the playlist)
+  // For a page that shows the website is down or asks for a verification, and a download that isn't a zip file (see getSourceCode() and saveSubtitleZip())
+  private static final int MAX_NUM_RETRIES = 2;
 
   public SubtitleFinder(GuiListener guiListener, boolean foreground, String format, String languageID, Video video, boolean firstMatch,
           VideoStrExportListener strExportListener) {
@@ -122,8 +127,23 @@ public class SubtitleFinder extends Worker {
     }
   }
 
-  // 403 errors are transient and due to Cloudflare/CAPTCHA
+  // 403 errors are transient and due to Cloudflare/CAPTCHA. A page that shows the website is down or asks for a verification (see isErrorPage()) is requested
+  // again, not from the cache (where it can be from an earlier request), without the website's saved cookies other than its check's (see
+  // Connection.removeNonCheckCookies()): once, and again (see MAX_NUM_RETRIES) while new ones were saved meanwhile, as a standalone web browser run for the
+  // website's check saves them with its check cookie.
   protected String getSourceCode(String url) throws Exception {
+    String source = getSourceCodeHelper(url);
+    for (int numRetries = 0; isErrorPage(source); numRetries++) {
+      Connection.removeFromCache(prevUrl);
+      if ((!Connection.removeNonCheckCookies(prevUrl) && numRetries != 0) || numRetries == MAX_NUM_RETRIES || isCancelled()) {
+        throw new ConnectionException(Connection.serverError(prevUrl));
+      }
+      source = getSourceCodeHelper(url);
+    }
+    return source;
+  }
+
+  private String getSourceCodeHelper(String url) throws Exception {
     String source;
     try {
       source = Connection.getSourceCode(prevUrl = url, DomainType.SUBTITLE, Constant.MS_1HR);
@@ -139,13 +159,57 @@ public class SubtitleFinder extends Worker {
       source = Connection.getSourceCode(prevUrl = e.url.replace(Str.get(512) + titleName, Str.get(512) + URLEncoder.encode(titleName, Constant.UTF8)),
               DomainType.SUBTITLE, Constant.MS_1HR);
     }
-
-    if (!Regex.firstMatch(source, 453).isEmpty()) {
-      Connection.removeFromCache(prevUrl);
-      throw new ConnectionException(Connection.serverError(prevUrl));
-    }
-
     return source;
+  }
+
+  // Whether the website answered with a page that shows it's down or asks for a verification (Str 453), instead of the page or file requested. A website can
+  // ask for a verification from requests with a session that it has come to turn down (such as the standalone web browser's, which its saved cookies have,
+  // see Connection.removeNonCheckCookies()), while it lets requests without one through.
+  private static boolean isErrorPage(String source) {
+    return !Regex.firstMatch(source, 453).isEmpty();
+  }
+
+  // Saves the subtitle's zip file. If the website answered with something other than a zip file, and the request sent saved cookies of the website other than
+  // its check's, the subtitle is requested again without them (see Connection.removeNonCheckCookies()), and again (see MAX_NUM_RETRIES) while new ones were
+  // saved meanwhile: a website can turn down a session with any page, not only with one that isErrorPage() knows. Returns false if the last answer is a page
+  // that shows the website is down or asks for a verification (see isErrorPage()): the other subtitles would get the same.
+  private boolean saveSubtitleZip(String url, String subtitleZip) throws Exception {
+    File zip = new File(subtitleZip);
+    for (int numRetries = 0;; numRetries++) {
+      Connection.saveData(url, subtitleZip, DomainType.SUBTITLE, true, prevUrl);
+      String page = pageStart(zip);
+      if (page == null) {
+        return true;
+      }
+      if (!Connection.removeNonCheckCookies(url) || numRetries == MAX_NUM_RETRIES || isCancelled()) {
+        return !isErrorPage(page);
+      }
+      if (Debug.DEBUG) {
+        Debug.println("subtitle download didn't get a zip file, so it's tried again without the website's saved cookies other than its check's: " + url);
+      }
+      IO.fileOp(zip, IO.RM_FILE); // So that only the retry's response is checked
+    }
+  }
+
+  // The start of the downloaded file as text (at most 1 MiB, enough to tell which page it is), or null if it's a zip file (which starts with PK), or if it's
+  // missing or can't be read: then it fails to unzip, as before
+  private static String pageStart(File file) {
+    if (!file.isFile()) {
+      return null;
+    }
+    try (InputStream is = new FileInputStream(file)) {
+      byte[] start = new byte[(int) Math.min(file.length(), 1 << 20)];
+      int length = 0, numRead;
+      while (length < start.length && (numRead = is.read(start, length, start.length - length)) != -1) {
+        length += numRead;
+      }
+      return (length >= 2 && start[0] == 'P' && start[1] == 'K' ? null : new String(start, 0, length, Constant.UTF8));
+    } catch (IOException e) {
+      if (Debug.DEBUG) {
+        Debug.print(e);
+      }
+      return null;
+    }
   }
 
   private boolean resultMatches(String result) {
@@ -272,8 +336,9 @@ public class SubtitleFinder extends Worker {
 
       IO.fileOp(subtitleDir, IO.MK_DIR);
       try {
+        boolean isSaved;
         try {
-          Connection.saveData(url, subtitleZip, DomainType.SUBTITLE, true, prevUrl);
+          isSaved = saveSubtitleZip(url, subtitleZip);
         } catch (Exception e) {
           if (Debug.DEBUG) {
             Debug.print(e);
@@ -282,6 +347,12 @@ public class SubtitleFinder extends Worker {
             guiListener.error(new ConnectionException(Connection.error(url)));
           }
           continue;
+        }
+        if (!isSaved) {
+          if (isCancelled()) {
+            return;
+          }
+          throw new ConnectionException(Connection.serverError(url));
         }
 
         try {

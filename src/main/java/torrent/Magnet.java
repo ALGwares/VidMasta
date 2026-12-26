@@ -109,10 +109,14 @@ public class Magnet extends Thread {
   private static Boolean wasNetworkAdapterConnected;
   // Seconds after the kill switch stops blocking downloads (such as when the VPN connects) when they're resumed: see bindToNetworkAdapter()
   private static final int[] RESUME_DELAYS = {3, 20, 60};
+  // At most how long BiglyBT's stop (as VidMasta exits) waits for the trackers of the downloads it stopped, unless the kill switch blocks downloads: see
+  // bindAzureus()
+  private static final int TRACKER_CLOSEDOWN_SECS = 5;
   private static int numResumesDone = RESUME_DELAYS.length; // Since the kill switch last stopped blocking downloads
   private static long unblockTime;
   private static final AtomicBoolean isReseedingDht = new AtomicBoolean();
   private static String connectedNetworkAdapter, blockingNetworkAdapter;
+  private static String bindingDebugMsg; // The binding that the debug log last showed (see bindAzureus()). With networkAdapterLock.
   // Checks of the chosen network adapter list the adapters without networkAdapterLock (see checkNetworkAdapter()), so they're numbered to be applied in order.
   // With the lock: the latest check applied, when it started, and what it found.
   private static final AtomicLong numNetworkAdapterChecks = new AtomicLong();
@@ -995,6 +999,11 @@ public class Magnet extends Thread {
       COConfigurationManager.setParameter("Bind IP", bindIp);
     }
     COConfigurationManager.setParameter("Enforce Bind IP", isRequired);
+    // After BiglyBT's stop (as VidMasta exits) has stopped the downloads, it waits for their trackers to answer the last requests, which tell them the
+    // downloads stopped: by default up to 20 seconds, and an exit that VidMasta had to halt after 30 seconds was mostly that wait. Not at all while the kill
+    // switch blocks downloads, as no tracker can be reached then. Otherwise briefly, as libtorrent does: a tracker that's up answers within a second or so,
+    // and magnet links often list trackers that never answer.
+    COConfigurationManager.setParameter("Tracker Client Closedown Timeout", isRequired && !isConnected ? 0 : TRACKER_CLOSEDOWN_SECS);
     // Once the kill switch stops blocking downloads (such as when the VPN connects), they're resumed at the first checks at least RESUME_DELAYS seconds later.
     // Not at once: BiglyBT rebinds its connections to the adapter on other threads, which takes about a second, and a check can come sooner than the usual 5
     // seconds (when the user changes a network setting). Then twice more, because DNS can still fail for several seconds after a network connects (and Java
@@ -1018,8 +1027,10 @@ public class Magnet extends Thread {
       }
     }
     wasNetworkAdapterConnected = (isRequired ? isConnected : null); // False while downloads are blocked
-    if (Debug.DEBUG) {
-      Debug.println("Bind IP: '" + bindIp + "', enforce: " + isRequired);
+    String debugMsg;
+    // Only when it changes, as the network adapter is checked every few seconds (see startNetworkAdapterMonitor())
+    if (Debug.DEBUG && !(debugMsg = "Bind IP: '" + bindIp + "', enforce: " + isRequired).equals(bindingDebugMsg)) {
+      Debug.println(bindingDebugMsg = debugMsg);
     }
   }
 

@@ -1,5 +1,6 @@
 package listener;
 
+import java.awt.Component;
 import java.io.File;
 import java.util.List;
 import javax.swing.text.Element;
@@ -74,7 +75,7 @@ public interface GuiListener {
 
   boolean isBanned(String id, String title, String year);
 
-  boolean unbanDownload(Long downloadID, String downloadName);
+  boolean unbanDownload(List<Long> downloadIDs, String downloadName);
 
   boolean newPlaylistItems(List<Object[]> items, int insertRow, int primaryItemIndex);
 
@@ -214,6 +215,38 @@ public interface GuiListener {
   // In KB/s, or 0 for no limit
   default int getMaxUploadSpeed() {
     return 0;
+  }
+
+  // Shows a pane in the main window with the message, a cancel button that calls cancel, and webBrowser, a heavyweight component that a web browser's window
+  // goes into once it's displayable, for a web page of the website site (its host name). Returns whether it shows it: not when there's no main window to show
+  // it in (such as before the main window has shown). The cancel button is enabled until enableWebBrowserCancel() says otherwise. The web browser's window can
+  // be taller than webBrowser: paneListener hears how tall, and how far up it's scrolled, which the pane remembers for each website, and when the user scrolls
+  // or resizes the pane.
+  default boolean showWebBrowser(String msg, String site, Component webBrowser, Runnable cancel, WebBrowserPaneListener paneListener) {
+    return false;
+  }
+
+  // What the pane that showWebBrowser() showed a web browser's component in tells the web browser. Called on the event dispatch thread, while the pane has the
+  // component.
+  @FunctionalInterface
+  interface WebBrowserPaneListener {
+
+    // Where the web browser's window goes in the component: it's height pixels tall, which can be more than the component, and scrolled up by y pixels, from 0
+    // to height minus the component's height
+    void scroll(int height, int y);
+
+    // The user scrolled the pane with its scrollbar, or the pane was resized (such as with its divider), so the user is at the web page
+    default void adjusted() {
+    }
+  }
+
+  // Enables or disables the cancel button of the pane that showWebBrowser() showed webBrowser in, if webBrowser is still there: it's disabled while there's
+  // nothing to cancel
+  default void enableWebBrowserCancel(Component webBrowser, boolean enable) {
+  }
+
+  // Takes webBrowser out of the pane that showWebBrowser() showed it in, if it's still there. The pane goes, unless the user pinned it: then it stays, blank.
+  default void hideWebBrowser(Component webBrowser) {
   }
 
   String wideSpace();

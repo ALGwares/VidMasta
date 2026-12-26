@@ -5,6 +5,7 @@ import com.toedter.calendar.JDateChooser;
 import com.toedter.calendar.JTextFieldDateEditor;
 import debug.Debug;
 import i18n.Bundle;
+import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
 import java.awt.Container;
@@ -69,6 +70,7 @@ import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -76,6 +78,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 import java.util.prefs.Preferences;
 import java.util.regex.Pattern;
 import javax.imageio.ImageIO;
@@ -125,6 +128,7 @@ import javax.swing.JTextField;
 import javax.swing.JTextPane;
 import javax.swing.JViewport;
 import javax.swing.KeyStroke;
+import javax.swing.LayoutFocusTraversalPolicy;
 import javax.swing.LayoutStyle.ComponentPlacement;
 import javax.swing.ListCellRenderer;
 import javax.swing.ListModel;
@@ -136,6 +140,7 @@ import javax.swing.RowFilter;
 import javax.swing.ScrollPaneConstants;
 import javax.swing.SpinnerNumberModel;
 import javax.swing.SwingConstants;
+import javax.swing.Timer;
 import javax.swing.TransferHandler;
 import javax.swing.UIManager;
 import javax.swing.WindowConstants;
@@ -153,6 +158,7 @@ import javax.swing.event.PopupMenuListener;
 import javax.swing.event.TableModelEvent;
 import javax.swing.filechooser.FileFilter;
 import javax.swing.filechooser.FileNameExtensionFilter;
+import javax.swing.plaf.SplitPaneUI;
 import javax.swing.plaf.basic.BasicSplitPaneUI;
 import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.DefaultTableModel;
@@ -189,6 +195,36 @@ public class GUI extends JFrame implements GuiListener {
   private boolean isRegularSearcher = true, cancelTVSelection, isAltSearch, isSubtitleMatch1, isTVShowSubtitle, forcePlay;
   private MenuElement popularSearchMenuElement;
   private final AtomicBoolean isPlaylistRestored = new AtomicBoolean(), playlistShown = new AtomicBoolean();
+  // The pane with an embedded web browser under splitPane (see showWebBrowser()), if it's shown, and the share of splitPane's height that the playlist keeps
+  // while it is (see keepPlaylistRatio()): its divider location as it was before (or where it shows, if it wasn't shown), or as the user moved it since
+  private volatile JSplitPane webBrowserSplitPane;
+  private volatile double webBrowserPlaylistRatio = -1;
+  // The pane's divider location as a ratio of its height (the share of the results and the playlist above it): the share that it keeps while it's shown (see
+  // keepWebBrowserRatio()), as it showed or as the user moved it since (see webBrowserMoved()), else as it was when the pane was last shown, or as the
+  // settings have it. The pane's web browser keeps the height that it has with the default location when the pane is made shorter (see layoutWebBrowser()).
+  private static final double DEFAULT_WEB_BROWSER_RATIO = 0.25;
+  private volatile double webBrowserRatio = DEFAULT_WEB_BROWSER_RATIO;
+  // Whether the pane stays shown, blank, while no web browser is in it (its pin button), as the settings have it
+  private volatile boolean isWebBrowserPinned;
+  // Which side of a split pane its divider's arrow buttons hid (see collapse())
+  private static final String TOP = "top", BOTTOM = "bottom";
+  // The pane's part under its divider, made once (see initWebBrowserPanel()): a row with a message, the pin button and the cancel button, above a view with
+  // the web browser's component and its scrollbar, if a web browser is in the pane, with the website that it shows (see showWebBrowser()) and what the cancel
+  // button calls for it, and what the pane tells it (see layoutWebBrowser() and webBrowserAdjusted()). On the event dispatch thread only.
+  private JPanel webBrowserPanel, webBrowserView;
+  private JLabel webBrowserMsgLabel;
+  private JButton webBrowserPinButton;
+  private JButton webBrowserCancelButton;
+  private JScrollBar webBrowserScrollBar;
+  private Component webBrowserComponent;
+  private String webBrowserSite;
+  private Runnable webBrowserCancel;
+  private WebBrowserPaneListener webBrowserPaneListener;
+  private boolean isWebBrowserLaidOut; // Whether layoutWebBrowser() is setting the scrollbar, rather than the user
+  private static final int WEB_BROWSER_SCROLL_UNIT = 16; // Pixels, for the scrollbar's arrows and a mouse wheel's notch (times the lines it scrolls)
+  private static final int MIN_WEB_BROWSER_HEIGHT = 16; // Pixels: a web browser pane with less room for its web browser has none for a web page to use
+  // How far the user scrolled the web browser pane's view down for each website that they did, as the settings have it (see layoutWebBrowser())
+  private final Map<String, Integer> webBrowserScrolls = new ConcurrentSkipListMap<>();
   private final Set<String> bannedTitles = new ConcurrentSkipListSet<String>();
   private final Set<Long> bannedDownloadIDs = new CopyOnWriteArraySet<Long>();
   private FileFilter torrentFileFilter, proxyListFileFilter, subtitleFileFilter;
@@ -212,14 +248,17 @@ public class GUI extends JFrame implements GuiListener {
   private AbstractPopupListener textComponentPopupListener;
   private final ActionListener htmlCopyListener = new HTMLCopyListener(), tableCopyListener = new TableCopyListener(),
           playlistTableCopyListener = new PlaylistTableCopyListener();
-  private final Object msgDialogLock = new Object(), optionDialogLock = new Object();
+  private final Object optionDialogLock = new Object();
   private final Lock playlistRestorationLock = new ReentrantLock();
   private final Settings settings = new Settings();
   private final Map<String, Icon> posters = new ConcurrentHashMap<String, Icon>(100);
+  private final Set<String> requestedPosters = ConcurrentHashMap.newKeySet(); // The image paths given to posterCacher (see poster())
   final BlockingQueue<String> posterImagePaths = new LinkedBlockingQueue<String>();
   private Thread posterCacher;
   private JTextComponent startDateTextComponent, endDateTextComponent;
   private TrayIcon trayIcon;
+  // A tray icon of a web browser's page that came while the window was minimized, while it's in the system tray (see showWebBrowserTrayMsg())
+  private TrayIcon webBrowserTrayIcon;
   private volatile Worker timedMsgThread;
   final Object timedMsgLock = new Object();
   private final FindControl findControl, playlistFindControl;
@@ -286,8 +325,14 @@ public class GUI extends JFrame implements GuiListener {
 
     statusBarTextField.setBackground(bgColor = getBackground());
     statusBarTextField.setForeground(fgColor = getForeground());
-    statusBarTextField.setSelectionColor(bgColor);
-    statusBarTextField.setSelectedTextColor(fgColor);
+    // The status bar's text can be selected and copied, but only a click gives its text fields the focus: the keyboard skips them, and so does the focus that
+    // a disabled or hidden component passes on (their carets would show)
+    setFocusTraversalPolicy(new LayoutFocusTraversalPolicy() {
+      @Override
+      protected boolean accept(Component component) {
+        return component != statusBarTextField && component != searchProgressTextField && super.accept(component);
+      }
+    });
 
     UI.addPopupMenu(tablePopupMenu, resultsSyncTable, true);
     UI.addPopupMenu(playlistTablePopupMenu, playlistSyncTable, false);
@@ -302,12 +347,14 @@ public class GUI extends JFrame implements GuiListener {
         popupTextComponent.getCaret().setSelectionVisible(true);
         if (popupTextComponent instanceof JTextFieldDateEditor) {
           popupTextComponent.removeFocusListener((FocusListener) popupTextComponent);
+        } else if (popupTextComponent == statusBarTextField) {
+          statusBarTextField.requestFocusInWindow(); // So a message selected with the menu stays (see setStatusBar)
         }
         show(textComponentPopupMenu, evt);
       }
     }, titleTextField, findTextField, playlistFindTextField, addProxiesTextArea, profileNameChangeTextField, customExtensionTextField, portTextField,
             commentsTextPane, msgEditorPane, faqEditorPane, aboutEditorPane, summaryEditorPane, authenticationUsernameTextField, authenticationPasswordField,
-            startDateTextComponent, endDateTextComponent);
+            startDateTextComponent, endDateTextComponent, statusBarTextField, searchProgressTextField);
 
     UI.addMouseListener(new AbstractPopupListener() {
       @Override
@@ -363,11 +410,7 @@ public class GUI extends JFrame implements GuiListener {
 
       @Override
       public Component getTableCellRendererComponent(JTable table, Object value, boolean isSelected, boolean hasFocus, int row, int column) {
-        String imagePath = (String) value;
-        if (imagePath == null || imagePath.startsWith(Constant.NO_IMAGE)) {
-          imagePath = Constant.PROGRAM_DIR + "noPoster.jpg";
-        }
-        label.setIcon(getPoster(imagePath));
+        label.setIcon(poster((String) value));
         return label;
       }
     });
@@ -542,6 +585,7 @@ public class GUI extends JFrame implements GuiListener {
     UI.setIcon(playlistRemoveButton, "remove");
     UI.setIcon(whitelistedToBlacklistedButton, "rightArrow");
     UI.setIcon(blacklistedToWhitelistedButton, "leftArrow");
+    initWebBrowserPanel();
 
     File proxies = new File(Constant.APP_DIR + Constant.PROXIES);
     if (proxies.exists()) {
@@ -674,6 +718,7 @@ public class GUI extends JFrame implements GuiListener {
       tvSubtitleDownloadMatch2Button}) {
       UI.resize(AbstractComponent.newInstance(button), stop, button.getName());
     }
+    UI.resize(AbstractComponent.newInstance(webBrowserPinButton), Str.str("GUI.webBrowserPinButton.text"), Str.str("GUI.webBrowserPinButton.text2"));
   }
 
   private void resizeExitBackupModeButton() {
@@ -702,18 +747,30 @@ public class GUI extends JFrame implements GuiListener {
     posterCacher = new Thread() {
       @Override
       public void run() {
-        try {
-          while (true) {
-            getPoster(posterImagePaths.take());
+        while (true) {
+          String posterPath;
+          try {
+            posterPath = posterImagePaths.take();
+          } catch (InterruptedException e) {
+            if (Debug.DEBUG) {
+              Debug.println("poster cacher stopped: " + e);
+            }
+            return;
           }
-        } catch (Exception e) {
-          if (Debug.DEBUG) {
-            Debug.println("poster cacher stopped: " + e);
+          try {
+            posters.computeIfAbsent(posterPath, imagePath -> new ImageIcon((new ImageIcon(imagePath)).getImage().getScaledInstance(60, -1,
+                    Image.SCALE_SMOOTH)));
+          } catch (Exception e) { // Its cell stays empty, and the next posters still come, as only this thread makes them (see poster())
+            if (Debug.DEBUG) {
+              Debug.print(e);
+            }
           }
+          resultsTable.repaint(); // So that the results show the new poster
         }
       }
     };
-    posterCacher.setPriority(Thread.MIN_PRIORITY);
+    // Below the event dispatch thread's priority, but not at the lowest any more, as the results' posters wait for it (see poster())
+    posterCacher.setPriority(Thread.NORM_PRIORITY - 1);
     posterCacher.start();
   }
 
@@ -723,8 +780,65 @@ public class GUI extends JFrame implements GuiListener {
     }
   }
 
-  Icon getPoster(String imagePath) {
-    return posters.computeIfAbsent(imagePath, imgPath -> new ImageIcon((new ImageIcon(imgPath)).getImage().getScaledInstance(60, -1, Image.SCALE_SMOOTH)));
+  // A result's poster, or null (an empty cell) until posterCacher has made it, so that the event dispatch thread never loads or scales an image itself, nor
+  // waits for posterCacher to finish one: posters' computeIfAbsent() holds back other threads' calls for that image (and others in its part of the map)
+  // until it's done, which kept the event dispatch thread waiting for 1.5 s for the first result's poster
+  private Icon poster(String imagePath) {
+    String posterPath = posterPath(imagePath);
+    Icon poster = posters.get(posterPath);
+    if (poster == null) {
+      requestPoster(posterPath);
+    }
+    return poster;
+  }
+
+  private void requestPoster(String posterPath) {
+    if (!posters.containsKey(posterPath) && requestedPosters.add(posterPath)) {
+      posterImagePaths.add(posterPath);
+    }
+  }
+
+  private static String posterPath(String imagePath) {
+    return (imagePath == null || imagePath.startsWith(Constant.NO_IMAGE) ? Constant.PROGRAM_DIR + "noPoster.jpg" : imagePath);
+  }
+
+  // The file choosers are made when they're first used, in the event dispatch thread: making one asks Windows' shell about each item on the desktop (for
+  // its list of folders), which kept the event dispatch thread busy for 1.4-4.6 s while VidMasta's window was being made, with four of them. What the
+  // first one asks the shell for takes the longest, so Main asks for it in the background while the window is made.
+  private JFileChooser proxyFileChooser() {
+    if (proxyFileChooser == null) {
+      proxyFileChooser = newFileChooser();
+    }
+    return proxyFileChooser;
+  }
+
+  private JFileChooser playlistFileChooser() {
+    if (playlistFileChooser == null) {
+      playlistFileChooser = newFileChooser();
+      playlistFileChooser.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
+    }
+    return playlistFileChooser;
+  }
+
+  private JFileChooser torrentFileChooser() {
+    if (torrentFileChooser == null) {
+      torrentFileChooser = newFileChooser();
+    }
+    return torrentFileChooser;
+  }
+
+  private JFileChooser subtitleFileChooser() {
+    if (subtitleFileChooser == null) {
+      subtitleFileChooser = newFileChooser();
+    }
+    return subtitleFileChooser;
+  }
+
+  private static JFileChooser newFileChooser() {
+    JFileChooser fileChooser = new JFileChooser();
+    fileChooser.setDialogType(JFileChooser.SAVE_DIALOG);
+    fileChooser.setCurrentDirectory(null);
+    return fileChooser;
   }
 
   private void initFileNameExtensionFilters() {
@@ -841,8 +955,6 @@ public class GUI extends JFrame implements GuiListener {
     textComponentDeleteMenuItem = new JMenuItem();
     textComponentPopupMenuSeparator1 = new Separator();
     textComponentSelectAllMenuItem = new JMenuItem();
-    proxyFileChooser = new JFileChooser();
-    playlistFileChooser = new JFileChooser();
     proxyDialog = new JDialog();
     proxyAddButton = new JButton();
     proxyRemoveButton = new JButton();
@@ -918,8 +1030,6 @@ public class GUI extends JFrame implements GuiListener {
     movieSubtitleLoadingLabel = new JLabel();
     timedMsgDialog = new JDialog();
     timedMsgLabel = new JLabel();
-    torrentFileChooser = new JFileChooser();
-    subtitleFileChooser = new JFileChooser();
     authenticationPanel = new JPanel();
     authenticationMessageLabel = new JLabel();
     authenticationUsernameLabel = new JLabel();
@@ -1918,13 +2028,6 @@ public class GUI extends JFrame implements GuiListener {
     });
     textComponentPopupMenu.add(textComponentSelectAllMenuItem);
 
-    proxyFileChooser.setDialogType(JFileChooser.SAVE_DIALOG);
-    proxyFileChooser.setCurrentDirectory(null);
-
-    playlistFileChooser.setDialogType(JFileChooser.SAVE_DIALOG);
-    playlistFileChooser.setCurrentDirectory(null);
-    playlistFileChooser.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
-
     proxyDialog.setTitle(bundle.getString("GUI.proxyDialog.title")); // NOI18N
     proxyDialog.setAlwaysOnTop(true);
     proxyDialog.setModal(true);
@@ -2643,12 +2746,6 @@ public class GUI extends JFrame implements GuiListener {
         .addContainerGap())
     );
 
-    torrentFileChooser.setDialogType(JFileChooser.SAVE_DIALOG);
-    torrentFileChooser.setCurrentDirectory(null);
-
-    subtitleFileChooser.setDialogType(JFileChooser.SAVE_DIALOG);
-    subtitleFileChooser.setCurrentDirectory(null);
-
     authenticationMessageLabel.setText(bundle.getString("GUI.authenticationMessageLabel.text")); // NOI18N
 
     authenticationUsernameLabel.setText(bundle.getString("GUI.authenticationUsernameLabel.text")); // NOI18N
@@ -3275,6 +3372,11 @@ public class GUI extends JFrame implements GuiListener {
       public void windowClosing(WindowEvent evt) {
         formWindowClosing(evt);
       }
+
+      public void windowDeiconified(WindowEvent evt) {
+        removeWebBrowserTrayIcon();
+        repaint(); // Restoring only puts back Swing's last image of the window, so a window that had gone blank would stay blank
+      }
     });
 
     titleTextField.setText(null);
@@ -3355,6 +3457,8 @@ public class GUI extends JFrame implements GuiListener {
     connectionIssueButton.setText(null);
     connectionIssueButton.setBorder(BorderFactory.createEtchedBorder());
     connectionIssueButton.setEnabled(false);
+    // Clicks leave the focus where it was. Otherwise disabling the button passes the focus on to another component.
+    connectionIssueButton.setRequestFocusEnabled(false);
     connectionIssueButton.setMargin(new Insets(0, 0, 0, 0));
     connectionIssueButton.setMaximumSize(new Dimension(18, 18));
     connectionIssueButton.setPreferredSize(new Dimension(0, 0));
@@ -3378,13 +3482,37 @@ public class GUI extends JFrame implements GuiListener {
     }
     for (Component dividerComponent : dividerComponents) {
       dividerComponent.addMouseListener(new MouseAdapter() {
+        private int pressLocation;
+
         @Override
         public void mousePressed(MouseEvent evt) {
-          if (playlistShown.compareAndSet(false, true)) {
-            playlistMenuItemActionPerformed(null);
+          pressLocation = splitPane.getDividerLocation();
+          if (evt.getSource() == divider) {
+            if (playlistShown.compareAndSet(false, true)) {
+              playlistMenuItemActionPerformed(null);
+            }
+          } else if (!playlistShown.get()) {
+            // The divider's up arrow: once it's clicked (see below), it moves the divider up from the bottom to the divider's last location (see
+            // BasicSplitPaneDivider), so that's where the playlist shows. Moving the divider there now would make the arrow move it on to the top.
+            splitPane.setLastDividerLocation(ratioLocation(splitPane, splitPane.getResizeWeight()));
+          }
+        }
+
+        @Override
+        public void mouseReleased(MouseEvent evt) {
+          if (evt.getSource() == divider && splitPane.getDividerLocation() != pressLocation) {
+            playlistMoved(); // The user dragged the divider (the divider's own listener, which moves it, comes first)
           }
         }
       });
+      if (dividerComponent instanceof AbstractButton) {
+        // The up arrow shows the playlist only once it's clicked: a press that's let go elsewhere (or a right-click) leaves it hidden, at the bottom
+        ((AbstractButton) dividerComponent).addActionListener(evt -> {
+          if (playlistShown.compareAndSet(false, true)) {
+            showPlaylistItems();
+          }
+        });
+      }
     }
     playlistPanel.addComponentListener(new ComponentAdapter() {
       @Override
@@ -5003,15 +5131,16 @@ public class GUI extends JFrame implements GuiListener {
       enableProxyButtons(false);
       UI.hide(proxyDialog);
 
-      proxyFileChooser.setFileFilter(proxyListFileFilter);
-      proxyFileChooser.setDialogType(JFileChooser.OPEN_DIALOG);
+      JFileChooser fileChooser = proxyFileChooser();
+      fileChooser.setFileFilter(proxyListFileFilter);
+      fileChooser.setDialogType(JFileChooser.OPEN_DIALOG);
       if (!proxyImportFile.isEmpty()) {
-        proxyFileChooser.setSelectedFile(new File(proxyImportFile));
+        fileChooser.setSelectedFile(new File(proxyImportFile));
       }
-      UI.nonModalDialogsToBackground(proxyFileChooser);
-      if (proxyFileChooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
+      UI.nonModalDialogsToBackground(fileChooser);
+      if (fileChooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
         try {
-          File proxyFile = proxyFileChooser.getSelectedFile();
+          File proxyFile = fileChooser.getSelectedFile();
           proxyImportFile = proxyFile.getPath();
           addProxies(IO.read(proxyFile), false);
         } catch (Exception e) {
@@ -5029,11 +5158,12 @@ public class GUI extends JFrame implements GuiListener {
         return;
       }
 
-      proxyFileChooser.setFileFilter(proxyListFileFilter);
-      proxyFileChooser.setDialogType(JFileChooser.SAVE_DIALOG);
-      proxyFileChooser.setSelectedFile(new File(proxyExportFile.isEmpty() ? Constant.PROXIES : proxyExportFile));
-      UI.nonModalDialogsToBackground(proxyFileChooser);
-      if (proxyFileChooser.showSaveDialog(this) == JFileChooser.APPROVE_OPTION) {
+      JFileChooser fileChooser = proxyFileChooser();
+      fileChooser.setFileFilter(proxyListFileFilter);
+      fileChooser.setDialogType(JFileChooser.SAVE_DIALOG);
+      fileChooser.setSelectedFile(new File(proxyExportFile.isEmpty() ? Constant.PROXIES : proxyExportFile));
+      UI.nonModalDialogsToBackground(fileChooser);
+      if (fileChooser.showSaveDialog(this) == JFileChooser.APPROVE_OPTION) {
         try {
           Collection<String> proxies = new ArrayList<String>(numProxies - 1);
           StringBuilder proxiesBuf = new StringBuilder(2048);
@@ -5045,7 +5175,7 @@ public class GUI extends JFrame implements GuiListener {
             }
           }
 
-          File proxyFile = proxyFileChooser.getSelectedFile();
+          File proxyFile = fileChooser.getSelectedFile();
           proxyExportFile = proxyFile.getPath();
           IO.write(proxyFile, proxiesBuf.toString().trim());
           numProxies = proxies.size();
@@ -5259,6 +5389,7 @@ public class GUI extends JFrame implements GuiListener {
       connectionIssueButton.setIcon(null);
       connectionIssueButton.setPreferredSize(new Dimension(0, 0));
       connectionIssueButton.setEnabled(false);
+      connectionIssueButton.revalidate(); // If a blink had the icon off already, setIcon(null) doesn't lay the status bar out again
       if ((ActionEvent.CTRL_MASK & evt.getModifiers()) == ActionEvent.CTRL_MASK) {
         msgDialogWindowClosing(null);
       } else {
@@ -5390,6 +5521,7 @@ public class GUI extends JFrame implements GuiListener {
     }
 
     private void formWindowClosing(WindowEvent evt) {
+      removeWebBrowserTrayIcon();
       setVisible(false);
       if (trayIcon != null && UI.trayIcon(this) == null && isPlaylistActive()) {
         try {
@@ -5663,7 +5795,15 @@ public class GUI extends JFrame implements GuiListener {
 
     private void playlistMenuItemActionPerformed(ActionEvent evt) {
       playlistShown.set(true);
-      splitPane.setDividerLocation(splitPane.getResizeWeight());
+      splitPane.setDividerLocation(ratioLocation(splitPane, splitPane.getResizeWeight()));
+      if (webBrowserSplitPane != null) {
+        webBrowserPlaylistRatio = splitPane.getResizeWeight(); // The share that it keeps while the web browser's pane is shown (see keepPlaylistRatio())
+      }
+      showPlaylistItems();
+    }
+
+    // The playlist has been shown (its divider is moving up to where it shows), so it gets the keyboard focus, and its items once they're restored
+    private void showPlaylistItems() {
       playlistSyncTable.requestFocusInWindow();
       if (!isPlaylistRestored.get()) {
         (new Worker() {
@@ -5731,9 +5871,10 @@ public class GUI extends JFrame implements GuiListener {
     }
 
     private void playlistSaveFolderMenuItemActionPerformed(ActionEvent evt) {
-      playlistFileChooser.setSelectedFile(new File(playlistDir));
-      if (save(playlistFileChooser)) {
-        playlistDir = playlistFileChooser.getSelectedFile().getPath();
+      JFileChooser fileChooser = playlistFileChooser();
+      fileChooser.setSelectedFile(new File(playlistDir));
+      if (save(fileChooser)) {
+        playlistDir = fileChooser.getSelectedFile().getPath();
       }
     }
 
@@ -5963,14 +6104,15 @@ public class GUI extends JFrame implements GuiListener {
         return;
       }
 
-      Long downloadID = playlistItem.groupDownloadID();
+      List<Long> downloadIDs = playlistItem.groupDownloadIDs();
       Icon icon = banIcon;
       String textKey = "banGroup";
-      if (bannedDownloadIDs.add(downloadID)) {
+      if (isDownloadBanned(downloadIDs)) {
+        bannedDownloadIDs.removeAll(downloadIDs);
+      } else {
+        bannedDownloadIDs.add(downloadIDs.get(0));
         icon = unbanIcon;
         textKey = "un" + textKey;
-      } else {
-        bannedDownloadIDs.remove(downloadID);
       }
       playlistBanGroupButton.setIcon(icon);
       playlistBanGroupMenuItem.setText(Str.str(textKey));
@@ -6210,7 +6352,9 @@ public class GUI extends JFrame implements GuiListener {
     if (msg == null || msg.isEmpty()) {
       return;
     }
-    synchronized (msgDialogLock) {
+    // The message and the button change together on the event dispatch thread, so that closing the messages or hiding the button, which clears them, can't
+    // come in between and leave the button with no messages
+    UI.run(false, () -> {
       String text = Regex.replaceAll(msgEditorPane.getText(), "\\s++", " ");
       if (text.contains(msg)) {
         return;
@@ -6224,47 +6368,39 @@ public class GUI extends JFrame implements GuiListener {
       msgEditorPane.setText("<html><head></head><body marginwidth=\"10\">" + text + "<p>" + msg + "</p><br></body></html>");
       msgEditorPane.setSelectionStart(0);
       msgEditorPane.setSelectionEnd(0);
-      if (!msgDialog.isVisible()) {
-        if (connectionIssueButton.isEnabled()) {
-          blinkConnectionIssueButton(false);
-        } else {
-          connectionIssueButton.setEnabled(true);
-          connectionIssueButton.setPreferredSize(new Dimension(18, 18));
-          connectionIssueButton.setIcon(warningIcon);
-          blinkConnectionIssueButton(true);
-        }
+      if (msgDialog.isVisible()) {
+        return;
       }
-    }
+      if (connectionIssueButton.isEnabled()) {
+        blinkConnectionIssueButton(0);
+      } else {
+        connectionIssueButton.setEnabled(true);
+        connectionIssueButton.setPreferredSize(new Dimension(18, 18));
+        connectionIssueButton.setIcon(warningIcon);
+        connectionIssueButton.revalidate();
+        blinkConnectionIssueButton(250);
+      }
+    });
   }
 
-  private void blinkConnectionIssueButton(final boolean delay) {
-    (new Worker() {
-      @Override
-      public void doWork() {
-        if (delay) {
-          try {
-            Thread.sleep(250);
-          } catch (InterruptedException e) {
-            if (Debug.DEBUG) {
-              Debug.print(e);
-            }
-          }
-        }
-        if (!msgDialog.isVisible()) {
-          connectionIssueButton.setIcon(null);
-          try {
-            Thread.sleep(250);
-          } catch (InterruptedException e) {
-            if (Debug.DEBUG) {
-              Debug.print(e);
-            }
-          }
-          if (!msgDialog.isVisible()) {
-            connectionIssueButton.setIcon(warningIcon);
-          }
-        }
+  // Turns the icon off after the delay, unless the button is hidden or the messages show, and on again 250 ms later, unless the button was hidden. On the
+  // event dispatch thread.
+  private void blinkConnectionIssueButton(int delay) {
+    Timer offTimer = new Timer(delay, offEvt -> {
+      if (!connectionIssueButton.isEnabled() || msgDialog.isVisible()) {
+        return;
       }
-    }).execute();
+      connectionIssueButton.setIcon(null);
+      Timer onTimer = new Timer(250, onEvt -> {
+        if (connectionIssueButton.isEnabled()) {
+          connectionIssueButton.setIcon(warningIcon);
+        }
+      });
+      onTimer.setRepeats(false);
+      onTimer.start();
+    });
+    offTimer.setRepeats(false);
+    offTimer.start();
   }
 
   private Window[] windows() {
@@ -6656,11 +6792,14 @@ public class GUI extends JFrame implements GuiListener {
         UI.select(downloadQualityButtonGroup, Integer.parseInt(settings[++i]));
         subtitleFormat = getFormat();
         splitPane.setResizeWeight(Double.parseDouble(settings[++i]));
+        if (webBrowserSplitPane != null) { // The share that the playlist keeps while the web browser's pane is shown (see keepPlaylistRatio())
+          webBrowserPlaylistRatio = splitPane.getResizeWeight();
+        }
         if (playlistShown.get()) {
           if (splitPane.getDividerLocation() + splitPane.getDividerSize() < splitPane.getHeight()) {
-            splitPane.setDividerLocation(splitPane.getResizeWeight());
+            splitPane.setDividerLocation(ratioLocation(splitPane, splitPane.getResizeWeight()));
           } else {
-            splitPane.setLastDividerLocation((int) ((splitPane.getHeight() - splitPane.getDividerSize()) * splitPane.getResizeWeight()));
+            splitPane.setLastDividerLocation(ratioLocation(splitPane, splitPane.getResizeWeight()));
           }
         }
         i += restoreButtons(settings, i, autoConfirmCheckBoxMenuItem, searchBanTitleEnableCheckBoxMenuItem);
@@ -6671,6 +6810,21 @@ public class GUI extends JFrame implements GuiListener {
         maxDownloadSpeed = speed(settings[++i]);
         maxUploadSpeed = speed(settings[++i]);
         workerListener.networkSettingsChanged();
+        double ratio = Double.parseDouble(settings[++i]);
+        if (ratio >= 0 && ratio <= 1) {
+          webBrowserRatio = ratio;
+          JSplitPane pane = webBrowserSplitPane;
+          if (pane != null) {
+            pane.setResizeWeight(ratio);
+            if (collapse(pane) == null) {
+              setDividerLocation(pane, ratio);
+            } else { // A side that its arrow buttons hid stays hidden, as the playlist's does: the other arrow button brings it back to the ratio
+              pane.setLastDividerLocation(dividerLocation(pane, ratio));
+            }
+          }
+        }
+        restoreWebBrowserPin(Boolean.parseBoolean(settings[++i]));
+        restoreWebBrowserScrolls(settings[++i]);
 
         if (!updateSettings) {
           return;
@@ -6732,15 +6886,49 @@ public class GUI extends JFrame implements GuiListener {
       settings.append(UI.selectedIndex(downloaderButtonGroup)).append(Constant.NEWLINE);
       settings.append(Constant.WINDOWS_XP_AND_HIGHER ? getTrailerPlayer() : -1).append(Constant.NEWLINE);
       settings.append(UI.selectedIndex(downloadQualityButtonGroup)).append(Constant.NEWLINE);
-      settings.append(playlistShown.get() ? (splitPane.getDividerLocation() / (double) (splitPane.getHeight() - splitPane.getDividerSize()))
-              : splitPane.getResizeWeight()).append(Constant.NEWLINE);
+      settings.append(playlistShown.get() ? playlistRatio() : splitPane.getResizeWeight()).append(Constant.NEWLINE);
       saveButtons(settings, autoConfirmCheckBoxMenuItem, searchBanTitleEnableCheckBoxMenuItem);
       settings.append(networkAdapter == null ? Constant.NULL : networkAdapter).append(Constant.NEWLINE);
       settings.append(isNetworkAdapterRequired).append(Constant.NEWLINE);
       settings.append(maxDownloadSpeed).append(Constant.NEWLINE);
       settings.append(maxUploadSpeed).append(Constant.NEWLINE);
+      settings.append(webBrowserRatio).append(Constant.NEWLINE);
+      settings.append(isWebBrowserPinned).append(Constant.NEWLINE);
+      settings.append(saveWebBrowserScrolls()).append(Constant.NEWLINE);
 
       IO.write(fileName, settings.toString().trim());
+    }
+
+    // How far the user scrolled the web browser pane down for each website (see layoutWebBrowser()): website=pixels, separated by spaces (host names have
+    // neither), or null for none
+    private String saveWebBrowserScrolls() {
+      StringBuilder scrolls = new StringBuilder(64);
+      webBrowserScrolls.forEach((site, y) -> scrolls.append(scrolls.length() == 0 ? "" : " ").append(site).append('=').append(y));
+      return scrolls.length() == 0 ? Constant.NULL : scrolls.toString();
+    }
+
+    private void restoreWebBrowserScrolls(String scrolls) {
+      Map<String, Integer> siteScrolls = new HashMap<>(8);
+      if (!scrolls.equals(Constant.NULL)) {
+        for (String siteScroll : Regex.split(scrolls, " ")) {
+          int separator = siteScroll.lastIndexOf('=');
+          if (separator > 0) {
+            try {
+              int y = Integer.parseInt(siteScroll.substring(separator + 1));
+              if (y > 0) {
+                siteScrolls.put(siteScroll.substring(0, separator), y);
+              }
+            } catch (NumberFormatException e) {
+              if (Debug.DEBUG) {
+                Debug.print(e);
+              }
+            }
+          }
+        }
+      }
+      webBrowserScrolls.keySet().retainAll(siteScrolls.keySet());
+      webBrowserScrolls.putAll(siteScrolls);
+      UI.run(false, webBrowserView::revalidate); // A web browser in the pane goes where its website now has it
     }
 
     private JComboBox[] comboBoxSet1() {
@@ -7116,6 +7304,565 @@ public class GUI extends JFrame implements GuiListener {
     }).execute();
   }
 
+  // Makes the web browser pane's part under its divider (see showWebBrowserPane()): a row with a message, the pin button and the cancel button, above a view
+  // with the web browser's component and its scrollbar while a web browser is in the pane (see setWebBrowser() and layoutWebBrowser()). The pin button keeps
+  // the pane shown, blank, while no web browser is in it, and says what a click on it does: Pin or Unpin (it's as wide as the wider of the two, see
+  // resizeContent(), so that the row doesn't move when it changes). The cancel button is enabled only while a web browser is in the pane and has something to
+  // cancel (see enableWebBrowserCancel()).
+  private void initWebBrowserPanel() {
+    webBrowserMsgLabel = new JLabel();
+    webBrowserPinButton = new JButton();
+    webBrowserPinButton.addActionListener(evt -> pinWebBrowser(!isWebBrowserPinned));
+    webBrowserCancelButton = new JButton();
+    webBrowserCancelButton.setEnabled(false);
+    webBrowserCancelButton.addActionListener(evt -> {
+      Runnable cancel = webBrowserCancel;
+      webBrowserCancelButton.setEnabled(false); // The web browser's run ends, so there's nothing left to cancel
+      if (cancel != null) {
+        cancel.run();
+      }
+    });
+    JPanel buttonPanel = new JPanel(new BorderLayout(5, 0));
+    buttonPanel.add(webBrowserPinButton, BorderLayout.LINE_START);
+    buttonPanel.add(webBrowserCancelButton, BorderLayout.CENTER);
+    JPanel msgPanel = new JPanel(new BorderLayout(10, 0));
+    msgPanel.add(webBrowserMsgLabel, BorderLayout.CENTER);
+    msgPanel.add(buttonPanel, BorderLayout.LINE_END);
+    webBrowserScrollBar = new JScrollBar(JScrollBar.VERTICAL);
+    webBrowserScrollBar.setUnitIncrement(WEB_BROWSER_SCROLL_UNIT);
+    webBrowserScrollBar.setVisible(false);
+    webBrowserScrollBar.addAdjustmentListener(evt -> webBrowserScrolled());
+    webBrowserScrollBar.addMouseWheelListener(evt -> webBrowserScrollBar.setValue(webBrowserScrollBar.getValue() + evt.getUnitsToScroll()
+            * webBrowserScrollBar.getUnitIncrement())); // A scrollbar scrolls by its wheel only in a scroll pane
+    webBrowserView = new JPanel(null) {
+      private static final long serialVersionUID = 1L;
+
+      @Override
+      public void doLayout() {
+        layoutWebBrowser();
+      }
+    };
+    // The divider above it can shrink the view down to nothing, leaving the message and buttons
+    webBrowserView.setMinimumSize(new Dimension(0, 0));
+    webBrowserView.setPreferredSize(new Dimension(0, 0));
+    webBrowserView.add(webBrowserScrollBar);
+    webBrowserView.addComponentListener(new ComponentAdapter() {
+      @Override
+      public void componentResized(ComponentEvent evt) {
+        webBrowserAdjusted();
+      }
+    });
+    webBrowserPanel = new JPanel(new BorderLayout(0, 5));
+    webBrowserPanel.add(msgPanel, BorderLayout.PAGE_START);
+    webBrowserPanel.add(webBrowserView, BorderLayout.CENTER);
+    updateWebBrowserPanelText();
+    splitPane.addComponentListener(new ComponentAdapter() {
+      @Override
+      public void componentResized(ComponentEvent evt) {
+        if (webBrowserSplitPane != null) { // The pane makes splitPane shorter or taller (as do its arrow buttons, its divider and the window)
+          keepPlaylistRatio();
+        }
+      }
+    });
+  }
+
+  // The web browser pane's texts in the current language, except a web browser's message, which comes with it (see showWebBrowser())
+  private void updateWebBrowserPanelText() {
+    if (webBrowserPanel == null) {
+      return; // Not made yet
+    }
+    updateWebBrowserPinButton();
+    webBrowserCancelButton.setText(Str.str("GUI.optionPane.cancelButton.text"));
+    webBrowserCancelButton.setToolTipText(Str.str("GUI.webBrowserCancelButton.toolTipText"));
+    if (webBrowserComponent == null) {
+      setWebBrowserMsg(Str.str("embeddedWebBrowserBlank"));
+    }
+  }
+
+  // The pin button's text and tooltip, for what a click on it does: pin the pane, or unpin it
+  private void updateWebBrowserPinButton() {
+    webBrowserPinButton.setText(Str.str(isWebBrowserPinned ? "GUI.webBrowserPinButton.text2" : "GUI.webBrowserPinButton.text"));
+    webBrowserPinButton.setToolTipText(Str.str(isWebBrowserPinned ? "GUI.webBrowserPinButton.toolTipText2" : "GUI.webBrowserPinButton.toolTipText"));
+  }
+
+  private void setWebBrowserMsg(String msg) {
+    webBrowserMsgLabel.setText(msg);
+    webBrowserMsgLabel.setToolTipText(msg);
+  }
+
+  // The pane goes under splitPane (the results and the playlist), in a split pane that replaces splitPane in the window's layout while it's shown, and takes
+  // most of the height, as web pages need it. The web browser takes the place of any other in the pane, whose run is ending (see hideWebBrowser()). A pane
+  // whose arrow button hid it shows it again (see expandWebBrowserPane()). The window shows, unless the user put it away (see showWebBrowserTrayMsg()).
+  @Override
+  public boolean showWebBrowser(final String msg, final String site, final Component webBrowser, final Runnable cancel,
+          final WebBrowserPaneListener paneListener) {
+    if (!isDisplayable()) {
+      return false;
+    }
+    UI.run(false, () -> {
+      setWebBrowser(webBrowser, site, cancel, paneListener, msg);
+      showWebBrowserPane(false);
+      expandWebBrowserPane();
+      if (!showWebBrowserTrayMsg(msg)) {
+        UI.show(this);
+        toFront();
+      }
+    });
+    return true;
+  }
+
+  // A web browser's page that comes while the window is in the system tray or minimized leaves it there, and its message shows from a tray icon instead
+  // (2026-12-19, the user: "if vidmasta is minimized or in the system tray, it should not be brought to the front when the embedded browser has a new page.
+  // instead a tray icon tooltip/minimized tooltip should show"). A minimized window gets a tray icon of the page's own (see webBrowserTrayIcon) until it
+  // shows again or the page goes (see removeWebBrowserTrayIcon()), not the window's own, whose being in the system tray means that the window is there (see
+  // formWindowClosing()). A click on either tray icon shows the window. So does a click on the message of the page's own icon (which has no menu), but not
+  // with Java 8 on Windows 10 and 11: its AWT takes a click on a notification only while the left mouse button is down as its own thread sees it, which it
+  // never is there (Java 11's doesn't check). Not the window's icon's message: see UI.addMinimizeToTraySupport().
+  // False, for the window to show instead, if it's shown, or if there's no system tray (nothing else could show the message).
+  private boolean showWebBrowserTrayMsg(String msg) {
+    if (trayIcon == null) {
+      return false;
+    }
+    try {
+      TrayIcon icon;
+      if (!isVisible()) {
+        if ((icon = UI.trayIcon(this)) == null) {
+          return false; // Not in the system tray, such as before the window first shows
+        }
+      } else if ((getExtendedState() & Frame.ICONIFIED) == Frame.ICONIFIED) {
+        if ((icon = webBrowserTrayIcon) == null) {
+          icon = new TrayIcon(getIconImage());
+          ActionListener show = evt -> {
+            removeWebBrowserTrayIcon();
+            UI.show(this);
+            toFront();
+          };
+          icon.addActionListener(show); // A click on the message (or a double-click on the tray icon)
+          icon.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseReleased(MouseEvent evt) {
+              if (evt.getButton() == MouseEvent.BUTTON1) {
+                show.actionPerformed(null);
+              }
+            }
+          });
+          UI.addToSystemTray(icon);
+          webBrowserTrayIcon = icon;
+        }
+        icon.setToolTip(msg);
+      } else {
+        return false;
+      }
+      String title = trayIcon.getToolTip();
+      int index = title.indexOf('\n'); // The playlist's item, if any, is under the window's title (see formWindowClosing())
+      icon.displayMessage(index == -1 ? title : title.substring(0, index), msg, MessageType.INFO);
+      return true;
+    } catch (Exception e) {
+      if (Debug.DEBUG) {
+        Debug.print(e);
+      }
+      return false;
+    }
+  }
+
+  // The tray icon of a web browser's page that came while the window was minimized goes (see showWebBrowserTrayMsg())
+  private void removeWebBrowserTrayIcon() {
+    TrayIcon icon = webBrowserTrayIcon;
+    if (icon != null) {
+      webBrowserTrayIcon = null;
+      UI.removeFromSystemTray(icon);
+    }
+  }
+
+  @Override
+  public void enableWebBrowserCancel(final Component webBrowser, final boolean enable) {
+    UI.run(false, () -> {
+      if (webBrowser == webBrowserComponent) {
+        webBrowserCancelButton.setEnabled(enable);
+      }
+    });
+  }
+
+  // The pane goes, unless it's pinned: then it stays, blank
+  @Override
+  public void hideWebBrowser(final Component webBrowser) {
+    UI.run(false, () -> {
+      if (webBrowser != webBrowserComponent) {
+        return; // Its pane has gone already, or another web browser has taken its place
+      }
+      setWebBrowser(null, null, null, null, Str.str("embeddedWebBrowserBlank"));
+      removeWebBrowserTrayIcon();
+      if (!isWebBrowserPinned) {
+        hideWebBrowserPane();
+      }
+    });
+  }
+
+  // Puts the web browser's component (or nothing, for a blank pane) under the pane's message, with its website, what the cancel button calls for it and what
+  // the pane tells it. The cancel button is enabled for a web browser until it says otherwise (see enableWebBrowserCancel()).
+  private void setWebBrowser(Component webBrowser, String site, Runnable cancel, WebBrowserPaneListener paneListener, String msg) {
+    if (webBrowserComponent != null) {
+      webBrowserView.remove(webBrowserComponent);
+    }
+    webBrowserComponent = webBrowser;
+    webBrowserSite = site;
+    webBrowserCancel = cancel;
+    webBrowserPaneListener = paneListener;
+    if (webBrowser != null) {
+      webBrowserView.add(webBrowser);
+    }
+    setWebBrowserMsg(msg);
+    webBrowserCancelButton.setEnabled(webBrowser != null);
+    webBrowserView.revalidate(); // The view itself, which its panel's layout leaves alone when its size stays the same
+    webBrowserPanel.repaint();
+  }
+
+  // Lays out the web browser pane's view: the web browser's component, and its scrollbar beside it while it has one. The web browser's window keeps the height
+  // that it has with the pane's divider at its default location (see defaultWebBrowserHeight()) when the pane is made shorter, so that its web page keeps its
+  // layout. The scrollbar then scrolls the web browser's window up (see WebBrowserPaneListener), and the pane shows it from where the user last scrolled it to
+  // for its website (as far down as it can then scroll, see webBrowserScrolled()), so that a short pane can show just the part of a web page with its
+  // website's check, each time the website shows it.
+  private void layoutWebBrowser() {
+    Component webBrowser = webBrowserComponent;
+    int width = webBrowserView.getWidth(), height = webBrowserView.getHeight(), webBrowserHeight = Math.max(height, defaultWebBrowserHeight());
+    boolean isScrollable = (webBrowser != null && webBrowserHeight > height);
+    int scrollBarWidth = (isScrollable ? Math.min(webBrowserScrollBar.getPreferredSize().width, width) : 0), y = 0;
+    isWebBrowserLaidOut = true;
+    try {
+      webBrowserScrollBar.setVisible(isScrollable);
+      webBrowserScrollBar.setBounds(width - scrollBarWidth, 0, scrollBarWidth, height);
+      String site = webBrowserSite;
+      Integer scrolled;
+      if (isScrollable && site != null && (scrolled = webBrowserScrolls.get(site)) != null) {
+        y = Math.min(scrolled, webBrowserHeight - height);
+      }
+      webBrowserScrollBar.setValues(y, height, 0, webBrowserHeight);
+      webBrowserScrollBar.setBlockIncrement(Math.max(height - WEB_BROWSER_SCROLL_UNIT, WEB_BROWSER_SCROLL_UNIT));
+    } finally {
+      isWebBrowserLaidOut = false;
+    }
+    if (webBrowser != null) {
+      webBrowser.setBounds(0, 0, width - scrollBarWidth, height);
+      WebBrowserPaneListener listener = webBrowserPaneListener;
+      if (listener != null) {
+        listener.scroll(webBrowserHeight, y);
+      }
+    }
+  }
+
+  // The user scrolled the web browser pane's view (see layoutWebBrowser()): how far is remembered for the web browser's website (a website that's at the top
+  // is forgotten), and the web browser hears that the user is at its page
+  private void webBrowserScrolled() {
+    if (isWebBrowserLaidOut || webBrowserComponent == null) {
+      return;
+    }
+    int y = webBrowserScrollBar.getValue();
+    String site = webBrowserSite;
+    if (site != null) {
+      if (y == 0) {
+        webBrowserScrolls.remove(site);
+      } else {
+        webBrowserScrolls.put(site, y);
+      }
+    }
+    WebBrowserPaneListener listener = webBrowserPaneListener;
+    if (listener != null) {
+      listener.scroll(webBrowserScrollBar.getMaximum(), y);
+      listener.adjusted();
+    }
+  }
+
+  // The web browser pane's view was resized, such as by the user moving the pane's divider or resizing the window: the web browser in it, if any, hears that
+  // the user is at its page
+  private void webBrowserAdjusted() {
+    WebBrowserPaneListener listener = webBrowserPaneListener;
+    if (webBrowserComponent != null && listener != null) {
+      listener.adjusted();
+    }
+  }
+
+  // The height that the web browser pane's view would have with the pane's divider at its default location (as dividerLocation() puts it)
+  private int defaultWebBrowserHeight() {
+    JSplitPane pane = webBrowserSplitPane;
+    if (pane == null) {
+      return 0;
+    }
+    int height = pane.getHeight() - pane.getDividerSize();
+    return height - ratioLocation(height, DEFAULT_WEB_BROWSER_RATIO) - Math.max(webBrowserPanel.getHeight() - webBrowserView.getHeight(), 0);
+  }
+
+  // The pin button: a pinned pane stays shown while no web browser is in it, and an unpinned one goes then
+  private void pinWebBrowser(boolean isPinned) {
+    isWebBrowserPinned = isPinned;
+    updateWebBrowserPinButton();
+    if (!isPinned && webBrowserComponent == null) {
+      hideWebBrowserPane();
+    }
+  }
+
+  // The pin as the settings have it. A pinned pane shows at once, collapsed, unless it's shown (see addNotify()), or with the window if it isn't displayable
+  // yet. An unpinned one goes, unless a web browser is in it.
+  private void restoreWebBrowserPin(boolean isPinned) {
+    isWebBrowserPinned = isPinned;
+    updateWebBrowserPinButton();
+    if (!isDisplayable()) {
+      return;
+    }
+    if (isPinned) {
+      showWebBrowserPane(true);
+    } else if (webBrowserComponent == null) {
+      hideWebBrowserPane();
+    }
+  }
+
+  // A pinned web browser pane shows as the window does (such as when VidMasta starts), so that the window never shows without it first: collapsed, however
+  // the user left it, as the playlist starts hidden. Its up arrow button shows it as high as it was, as does a web browser (see expandWebBrowserPane()). It's
+  // laid out at once (see showWebBrowserPane()), which needs the window to be displayable.
+  @Override
+  public void addNotify() {
+    super.addNotify();
+    if (isWebBrowserPinned) {
+      showWebBrowserPane(true);
+    }
+  }
+
+  // Shows the pane, unless it's shown: collapsed (its lower part hidden by its down arrow button, which remembers where its divider was, so that its up
+  // arrow button brings it back there), or not
+  private void showWebBrowserPane(boolean isCollapsed) {
+    if (webBrowserSplitPane != null) {
+      return;
+    }
+    webBrowserPlaylistRatio = (playlistShown.get() ? playlistRatio() : splitPane.getResizeWeight()); // Where a playlist that isn't shown yet shows
+    double resultsRatio = webBrowserRatio;
+    JSplitPane pane = new JSplitPane(JSplitPane.VERTICAL_SPLIT) {
+      private static final long serialVersionUID = 1L;
+      private int laidOutHeight; // Less the divider, as the pane was last laid out
+      private boolean isLaidOut; // While it's laid out, which moves its divider by itself when its height changes
+
+      // A pane whose height changed keeps its divider at its share (see keepWebBrowserRatio()), laid out again at once, so that its parts never show where
+      // the pane's UI put them first
+      @Override
+      public void doLayout() {
+        int height = getHeight() - getDividerSize(), lastHeight = laidOutHeight;
+        boolean isCollapsed = (lastHeight > 0 && collapse(this, getDividerLocation(), lastHeight + getDividerSize()) != null); // As it was laid out
+        laidOutHeight = height;
+        isLaidOut = true;
+        try {
+          super.doLayout();
+          if (lastHeight > 0 && height > 0 && height != lastHeight && keepWebBrowserRatio(this, isCollapsed)) {
+            super.doLayout();
+          }
+        } finally {
+          isLaidOut = false;
+        }
+      }
+
+      @Override
+      public void setDividerLocation(int location) {
+        super.setDividerLocation(location);
+        if (!isLaidOut) {
+          webBrowserMoved(this, location);
+        }
+      }
+    };
+    pane.setBorder(null);
+    pane.setDividerSize(splitPane.getDividerSize());
+    pane.setContinuousLayout(true);
+    pane.setResizeWeight(resultsRatio);
+    pane.addComponentListener(new ComponentAdapter() {
+      @Override
+      public void componentResized(ComponentEvent evt) {
+        webBrowserView.revalidate(); // The web browser's height can change when the view's doesn't (see layoutWebBrowser())
+      }
+    });
+    ((GroupLayout) getContentPane().getLayout()).replace(splitPane, pane); // Before splitPane goes into the pane, as that removes it from the layout
+    pane.setTopComponent(splitPane);
+    pane.setBottomComponent(webBrowserPanel);
+    webBrowserSplitPane = pane;
+    validate(); // The whole window, which hasn't been laid out yet when it's just been made displayable (see addNotify())
+    setDividerLocation(pane, resultsRatio);
+    validate();
+    keepPlaylistRatio();
+    validate(); // Before splitPane's height changes, as a split pane whose height changes keeps its sides' share, not a new divider location
+    if (isCollapsed) {
+      clickArrow(pane, false); // As the user would, so that the arrow buttons keep its lower part hidden when the window is resized (see clickArrow())
+      validate();
+    }
+  }
+
+  // A web browser's page needs the user, so a pane whose down arrow button hid its lower part (such as a pinned pane, which shows collapsed, see addNotify())
+  // shows it again, as high as it was, as its up arrow button would. A pane whose up arrow button hid the results above it stays as it is: the web browser
+  // has all of it. A pane left with next to no room for the web browser (the user can move the divider down to the pane's message and buttons) shows it at
+  // the default height.
+  private void expandWebBrowserPane() {
+    JSplitPane pane = webBrowserSplitPane;
+    if (pane == null) {
+      return;
+    }
+    if (BOTTOM.equals(collapse(pane))) {
+      clickArrow(pane, true); // From the bottom, the up arrow moves the divider back to where the down arrow moved it from
+    }
+    if (!hasWebBrowserRoom(pane, pane.getDividerLocation())) { // Also when the divider has no arrow buttons (see clickArrow())
+      setDividerLocation(pane, DEFAULT_WEB_BROWSER_RATIO);
+    }
+  }
+
+  private void hideWebBrowserPane() {
+    JSplitPane pane = webBrowserSplitPane;
+    if (pane == null) {
+      return;
+    }
+    webBrowserSplitPane = null;
+    ((GroupLayout) getContentPane().getLayout()).replace(pane, splitPane);
+    getContentPane().validate();
+    keepPlaylistRatio(); // The share that it kept while the pane was shown
+    getContentPane().repaint();
+  }
+
+  // The playlist's divider at the share of splitPane's height that it keeps while the web browser's pane is shown (see webBrowserPlaylistRatio): a split pane
+  // that's resized shares the change out by its resize weight (within its sides' minimum sizes), so the playlist would otherwise get taller or shorter with
+  // each change of the pane's height. A playlist that its arrow buttons hid (or the results above it) stays so, and they bring it back at that share. Nothing
+  // for a playlist that hasn't been shown, or a splitPane without height (it would get a negative location). Rounded (see ratioLocation()), so that the
+  // location that the ratio came from comes back as it was when the pane is hidden again.
+  private void keepPlaylistRatio() {
+    double ratio = webBrowserPlaylistRatio;
+    int height = splitPane.getHeight() - splitPane.getDividerSize();
+    if (!playlistShown.get() || ratio < 0 || height <= 0) {
+      return;
+    }
+    int location = ratioLocation(height, ratio);
+    if (collapse(splitPane) == null) {
+      splitPane.setDividerLocation(location);
+    } else {
+      splitPane.setLastDividerLocation(location);
+    }
+  }
+
+  // The user moved the playlist's divider: while the web browser's pane is shown, the playlist keeps that share of splitPane from now on (see
+  // keepPlaylistRatio()). Not when the divider is at the top or bottom, where the playlist's arrow buttons put it, and from where they bring it back.
+  private void playlistMoved() {
+    if (webBrowserSplitPane != null && playlistShown.get() && collapse(splitPane) == null) {
+      webBrowserPlaylistRatio = ratio(splitPane, splitPane.getResizeWeight());
+    }
+  }
+
+  // The playlist's divider location as a ratio of splitPane's height: the share that it keeps while the web browser's pane is shown (see keepPlaylistRatio()),
+  // else as it is, and as it was before its arrow buttons hid a side of it, if they did (see ratio()). Between 0 and 1, as JSplitPane's ratios must be
+  // (splitPane's resize weight if it has no height to compare with).
+  private double playlistRatio() {
+    double ratio = webBrowserPlaylistRatio;
+    return webBrowserSplitPane != null && ratio >= 0 ? ratio : ratio(splitPane, splitPane.getResizeWeight());
+  }
+
+  // The web browser pane's divider at the share of the pane's height that it keeps (see webBrowserRatio), now that the pane's height changed (see
+  // showWebBrowserPane()): a split pane that's resized shares the change out by its resize weight, with the top's share cut off (see BasicSplitPaneUI), so a
+  // window made shorter in small steps, as the user does, would leave the divider where it was, and the web browser shorter than its default height, with a
+  // scrollbar (see layoutWebBrowser()). A side that the pane's arrow buttons hid stays so, and they bring it back at that share, as the playlist's do (see
+  // keepPlaylistRatio()). Rounded (see ratioLocation()), and not so low that the pane's message and buttons don't show. True if the divider moved.
+  private boolean keepWebBrowserRatio(JSplitPane pane, boolean isCollapsed) {
+    int height = pane.getHeight() - pane.getDividerSize(), location = Math.max(0, Math.min(ratioLocation(height, webBrowserRatio), height
+            - pane.getBottomComponent().getMinimumSize().height));
+    if (isCollapsed) {
+      pane.setLastDividerLocation(location);
+      return false;
+    }
+    if (location == pane.getDividerLocation()) {
+      return false;
+    }
+    pane.setDividerLocation(location);
+    return true;
+  }
+
+  // The web browser pane's divider moved, by the user, or to where the pane shows it (see showWebBrowserPane()): the pane keeps that share of its height from
+  // now on (see keepWebBrowserRatio()). Not if it's where the pane's share already puts it, or at the top or bottom, where the pane's arrow buttons put it,
+  // and from where they bring it back. A divider at the default location keeps exactly the default ratio, also if the pane's share put it there: a share a
+  // bit more than that (as the location's own can be, see ratioLocation(), and as settings saved before could have it) would put the divider a pixel under
+  // the default location at another height of the pane, where the web browser would be a pixel short of its default height, with a scrollbar for that pixel
+  // (see layoutWebBrowser()).
+  private void webBrowserMoved(JSplitPane pane, int location) {
+    int height = pane.getHeight() - pane.getDividerSize();
+    if (pane != webBrowserSplitPane || height <= 0 || collapse(pane, location, pane.getHeight()) != null) {
+      return;
+    }
+    if (location == dividerLocation(pane, DEFAULT_WEB_BROWSER_RATIO)) {
+      webBrowserRatio = DEFAULT_WEB_BROWSER_RATIO;
+    } else if (location != ratioLocation(height, webBrowserRatio)) {
+      webBrowserRatio = location / (double) height;
+    }
+  }
+
+  // Moves the web browser pane's divider to the ratio of the pane's height (see dividerLocation())
+  private static void setDividerLocation(JSplitPane pane, double ratio) {
+    pane.setDividerLocation(dividerLocation(pane, ratio));
+  }
+
+  // The web browser pane's divider location for the ratio of the pane's height. A location so low that a web browser would have next to no room under the
+  // pane's message and buttons (see hasWebBrowserRoom()) is the default one instead, as a web page shows there: the ratio can be from a taller window, or
+  // from a pane that the user made that short. The default one, too, isn't so low that the message and buttons don't show.
+  private static int dividerLocation(JSplitPane pane, double ratio) {
+    int height = pane.getHeight() - pane.getDividerSize(), location = ratioLocation(height, ratio);
+    return Math.max(0, Math.min(hasWebBrowserRoom(pane, location) ? location : ratioLocation(height, DEFAULT_WEB_BROWSER_RATIO), height
+            - pane.getBottomComponent().getMinimumSize().height));
+  }
+
+  // Whether the web browser pane's divider at that location leaves a web browser at least MIN_WEB_BROWSER_HEIGHT pixels under the pane's message and buttons
+  private static boolean hasWebBrowserRoom(JSplitPane pane, int location) {
+    return pane.getHeight() - pane.getDividerSize() - pane.getBottomComponent().getMinimumSize().height - location >= MIN_WEB_BROWSER_HEIGHT;
+  }
+
+  // The split pane's divider location as a ratio of its height. If its arrow buttons hid a side of it, the location is where they moved it from: where its
+  // other arrow button moves it back to. Between 0 and 1, as JSplitPane's ratios must be, or the fallback if the split pane has no height to compare with.
+  private static double ratio(JSplitPane pane, double fallback) {
+    int height = pane.getHeight() - pane.getDividerSize(), location = (collapse(pane) == null ? pane.getDividerLocation() : pane.getLastDividerLocation());
+    return height <= 0 || location < 0 ? fallback : Math.min(Math.max(location / (double) height, 0), 1);
+  }
+
+  // The split pane's divider location for that ratio of its height (see ratio()). Rounded, not cut off as JSplitPane.setDividerLocation(double) does: a
+  // location saved as a ratio then comes back where it was, not a pixel higher for about 3% of locations each time (when the pane is shown again, or
+  // VidMasta starts again).
+  private static int ratioLocation(JSplitPane pane, double ratio) {
+    return ratioLocation(pane.getHeight() - pane.getDividerSize(), ratio);
+  }
+
+  // A divider location for that ratio of the height (see ratioLocation(JSplitPane, double))
+  private static int ratioLocation(int height, double ratio) {
+    return (int) Math.round(height * ratio);
+  }
+
+  // Which side of the split pane its divider hides, if any: TOP if it's at the top, as its up arrow button puts it from elsewhere, BOTTOM if it's at the
+  // bottom, as its down arrow button puts it from elsewhere (see BasicSplitPaneDivider), or null (also if the split pane has no height yet)
+  private static String collapse(JSplitPane pane) {
+    return collapse(pane, pane.getUI().getDividerLocation(pane), pane.getHeight());
+  }
+
+  // Which side of the split pane its divider would hide at that location, with the split pane that high (see collapse(JSplitPane))
+  private static String collapse(JSplitPane pane, int location, int height) {
+    if (height <= 0) {
+      return null;
+    }
+    Insets insets = pane.getInsets();
+    return location <= insets.top ? TOP : (location >= height - insets.bottom - pane.getDividerSize() ? BOTTOM : null);
+  }
+
+  // Clicks the split pane's up or down arrow button, as the user would. One that hides a side remembers where the divider was, so that the other one brings it
+  // back there, and the side stays hidden when the split pane is resized (see BasicSplitPaneDivider). Nothing happens if the divider has no arrow buttons (a
+  // look and feel can leave them out).
+  private static void clickArrow(JSplitPane pane, boolean isUp) {
+    SplitPaneUI ui = pane.getUI();
+    if (!(ui instanceof BasicSplitPaneUI)) {
+      return;
+    }
+    List<AbstractButton> arrows = new ArrayList<>(2);
+    for (Component component : ((BasicSplitPaneUI) ui).getDivider().getComponents()) {
+      if (component instanceof AbstractButton) {
+        arrows.add((AbstractButton) component);
+      }
+    }
+    if (arrows.size() == 2) {
+      arrows.get(isUp ? 0 : 1).doClick(0); // BasicSplitPaneDivider adds the up arrow, then the down arrow
+    }
+  }
+
   Window resultsToBackground() {
     Window alwaysOnTopFocus = KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusedWindow();
     resultsToBackground2();
@@ -7282,11 +8029,13 @@ public class GUI extends JFrame implements GuiListener {
             (proxyParts = Regex.split(proxy, 256))[0], proxyParts[1])), browserNotificationCheckBoxMenuItem);
   }
 
-  private String save(final JFileChooser fileChooser, final FileFilter fileFilter, final String selectedFilePath, File file) throws Exception {
+  private String save(final Supplier<JFileChooser> fileChooserSupplier, final FileFilter fileFilter, final String selectedFilePath, File file)
+          throws Exception {
     final AtomicReference<File> selectedFileRef = new AtomicReference<File>();
     UI.run(true, new Runnable() {
       @Override
       public void run() {
+        JFileChooser fileChooser = fileChooserSupplier.get(); // Here, as it can be made now (see proxyFileChooser())
         fileChooser.setFileFilter(fileFilter);
         fileChooser.setSelectedFile(new File(selectedFilePath));
         if (save(fileChooser)) {
@@ -7312,7 +8061,7 @@ public class GUI extends JFrame implements GuiListener {
 
   @Override
   public void saveTorrent(File torrentFile) throws Exception {
-    String saveDir = save(torrentFileChooser, torrentFileFilter, torrentDir + torrentFile.getName(), torrentFile);
+    String saveDir = save(this::torrentFileChooser, torrentFileFilter, torrentDir + torrentFile.getName(), torrentFile);
     if (saveDir != null) {
       torrentDir = saveDir;
     }
@@ -7320,7 +8069,7 @@ public class GUI extends JFrame implements GuiListener {
 
   @Override
   public void saveSubtitle(String saveFileName, File subtitleFile) throws Exception {
-    String saveDir = save(subtitleFileChooser, subtitleFileFilter, subtitleDir + saveFileName, subtitleFile);
+    String saveDir = save(this::subtitleFileChooser, subtitleFileFilter, subtitleDir + saveFileName, subtitleFile);
     if (saveDir != null) {
       subtitleDir = saveDir;
     }
@@ -7463,7 +8212,9 @@ public class GUI extends JFrame implements GuiListener {
     searchProgressUpdate(0, 0);
 
     Connection.unfailDownloadLinkInfo();
+    posterImagePaths.clear(); // The last search's posters still waiting for posterCacher, which would make this search's wait
     posters.clear();
+    requestedPosters.clear();
     if (isTVShow) {
       trailerEpisodes.clear();
       downloadLinkEpisodes.clear();
@@ -7522,7 +8273,7 @@ public class GUI extends JFrame implements GuiListener {
         resultsSyncTable.addRow(result);
       }
     });
-    posterImagePaths.add((String) result[imageCol]);
+    requestPoster(posterPath((String) result[imageCol]));
   }
 
   @Override
@@ -7595,15 +8346,19 @@ public class GUI extends JFrame implements GuiListener {
   }
 
   @Override
-  public boolean unbanDownload(Long downloadID, String downloadName) {
-    if (bannedDownloadIDs.contains(downloadID)) {
+  public boolean unbanDownload(List<Long> downloadIDs, String downloadName) {
+    if (isDownloadBanned(downloadIDs)) {
       if (showConfirm(Str.str("banDownloadConfirm", downloadName), null) == JOptionPane.YES_OPTION) {
         return false;
       }
-      bannedDownloadIDs.remove(downloadID);
-      return true;
+      bannedDownloadIDs.removeAll(downloadIDs);
     }
     return true;
+  }
+
+  // Whether a download is banned by any of its IDs (see PlaylistItem.groupDownloadIDs()). A ban is saved by its first ID, and unbanning removes them all.
+  private boolean isDownloadBanned(Collection<Long> downloadIDs) {
+    return downloadIDs.stream().anyMatch(bannedDownloadIDs::contains);
   }
 
   @Override
@@ -7661,7 +8416,7 @@ public class GUI extends JFrame implements GuiListener {
       UI.run(false, new Runnable() {
         @Override
         public void run() {
-          splitPane.setDividerLocation(splitPane.getResizeWeight());
+          splitPane.setDividerLocation(ratioLocation(splitPane, splitPane.getResizeWeight()));
         }
       });
     }
@@ -7730,7 +8485,7 @@ public class GUI extends JFrame implements GuiListener {
     }
     PlaylistItem playlistItem = playlistItems[0];
     if (playlistItems.length == 1) {
-      boolean isBanned = bannedDownloadIDs.contains(playlistItem.groupDownloadID()), canBan = playlistItem.canBan();
+      boolean isBanned = isDownloadBanned(playlistItem.groupDownloadIDs()), canBan = playlistItem.canBan();
       playlistBanGroupButton.setIcon(isBanned ? unbanIcon : banIcon);
       playlistBanGroupButton.setEnabled(canBan);
       playlistBanGroupMenuItem.setText(Str.str((isBanned ? "un" : "") + "banGroup"));
@@ -7917,16 +8672,24 @@ public class GUI extends JFrame implements GuiListener {
 
   @Override
   public void setStatusBar(String msg) {
-    if (!statusBarTextField.getText().equals(msg)) {
+    if (!isStatusBarTextSelected() && !statusBarTextField.getText().equals(msg)) {
       statusBarTextField.setText(msg);
     }
   }
 
   @Override
   public void clearStatusBar() {
-    if (!statusBarTextField.getText().isEmpty()) {
+    if (!isStatusBarTextSelected() && !statusBarTextField.getText().isEmpty()) {
       statusBarTextField.setText(null);
     }
+  }
+
+  // A message stays while it's being copied: while some of its text is selected and the status bar has the window's focus (until a click elsewhere, for
+  // example). The text popup menu (with Copy) has the focus for the moment while it shows, so this goes by the permanent focus owner, in an active window.
+  private boolean isStatusBarTextSelected() {
+    KeyboardFocusManager focusManager = KeyboardFocusManager.getCurrentKeyboardFocusManager();
+    return focusManager.getPermanentFocusOwner() == statusBarTextField && focusManager.getFocusOwner() != null
+            && statusBarTextField.getSelectionStart() != statusBarTextField.getSelectionEnd();
   }
 
   @Override
@@ -8624,6 +9387,7 @@ public class GUI extends JFrame implements GuiListener {
     UIManager.put("OptionPane.noButtonText", Str.str("GUI.optionPane.noButton.text"));
     UIManager.put("OptionPane.okButtonText", Str.str("GUI.optionPane.okButton.text"));
     UIManager.put("OptionPane.cancelButtonText", Str.str("GUI.optionPane.cancelButton.text"));
+    updateWebBrowserPanelText();
 
     resizeContent();
   }

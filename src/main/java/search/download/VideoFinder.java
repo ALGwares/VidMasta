@@ -54,6 +54,7 @@ import util.Connection.WebBrowserRequest;
 import util.ConnectionException;
 import util.Constant;
 import util.IO;
+import util.MagnetLink;
 import util.MediaPlayer;
 import util.Regex;
 import util.ThrowableUtil;
@@ -292,6 +293,16 @@ public class VideoFinder extends Worker {
     }
   }
 
+  // Whether the workers that a summary search starts once the summary shows (for the storyline and a TV show's episodes) are done. Until then, they're still
+  // part of the search, so that background requests (see Connection.runWhenNotSearching()) don't make them wait, such as for the web browser.
+  public static boolean areSummaryWorkersDone() {
+    return isDone(summaryFinder) && isDone(episodeFinder);
+  }
+
+  private static boolean isDone(Worker worker) {
+    return worker == null || worker.getState() == AbstractWorker.StateValue.DONE;
+  }
+
   private void findSummary() throws Exception {
     if (strExportListener != null) {
       updateOldTitleAndSummary();
@@ -461,7 +472,7 @@ public class VideoFinder extends Worker {
         TorrentFinder.saveOrdering(torrent.id, Constant.ANY, video.episode, orderByLeechers);
       }
 
-      if (!guiListener.unbanDownload(Str.hashCode(torrent.magnetLink), torrent.name())) {
+      if (!guiListener.unbanDownload(MagnetLink.downloadIDs(torrent.magnetLink), torrent.name())) {
         addVideoToPlaylist();
       } else if (torrent.isSafe || !guiListener.canShowSafetyWarning()) {
         saveTorrentHelper(torrent);
@@ -768,15 +779,19 @@ public class VideoFinder extends Worker {
     for (Entry<String, String> result : results) {
       String videoId = result.getKey();
 
-      // Expire cached source code in 1hr because video link in source code has built in expiration of a few hours
-      String sourceCode = Connection.getSourceCode(String.format(Str.get(752), videoId), DomainType.VIDEO_INFO, !prefetch, Constant.MS_1HR);
+      // The video link in the page expires (about a day after the page was made), so a cached copy over an hour old isn't used: getSourceCode() would return
+      // it as is (refreshing it in the background), and its link could have expired, which the media player gets as HTTP 403
+      String url = String.format(Str.get(752), videoId);
+      Connection.removeFromCacheIfTooOld(url, Constant.MS_1HR);
+      String sourceCode = Connection.getSourceCode(url, DomainType.VIDEO_INFO, !prefetch, Constant.MS_1HR);
       if (isCancelled()) {
         return null;
       }
 
       List<String> videoInfos = Regex.matches(sourceCode, 753);
       if (videoInfos.isEmpty()) {
-        sourceCode = Connection.getSourceCode(String.format(Str.get(812), videoId), DomainType.VIDEO_INFO, !prefetch, Constant.MS_1HR);
+        Connection.removeFromCacheIfTooOld(url = String.format(Str.get(812), videoId), Constant.MS_1HR);
+        sourceCode = Connection.getSourceCode(url, DomainType.VIDEO_INFO, !prefetch, Constant.MS_1HR);
         if (isCancelled()) {
           return null;
         }

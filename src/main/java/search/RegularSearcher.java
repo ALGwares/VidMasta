@@ -212,7 +212,8 @@ public class RegularSearcher extends AbstractSearcher {
     boolean tvShow = isTVShow(titleMatch);
     Video video = new Video(VideoSearch.normalize(Regex.firstMatch(Regex.match(titleMatch, 23), 628)), Regex.match(titleMatch, 25), Regex.firstMatch(
             yearAndType, 29), tvShow, Regex.isMatch(Regex.match(yearAndType, 796), tvShow ? 591 : 592));
-    if (video.id.isEmpty() || video.title.isEmpty() || video.year.isEmpty() || (title.isEmpty() && guiListener.isBanned(video.id, video.title, video.year))) {
+    // A title whose entry shows no year (such as one that shows only its upcoming release date) gets the year from its page (see update())
+    if (video.id.isEmpty() || video.title.isEmpty() || (!video.year.isEmpty() && isBanned(video))) {
       return;
     }
     video.rating = VideoSearch.rating(Regex.firstMatch(Regex.match(titleMatch, 30), 32));
@@ -243,17 +244,11 @@ public class RegularSearcher extends AbstractSearcher {
       return false;
     }
 
-    if (video.year.isEmpty()) {
+    if (video.year.isEmpty()) { // Checked once its page has given it (see update())
       if (Debug.DEBUG) {
-        Debug.println("video (" + video.title + ", " + video.year + ") year is unknown!");
+        Debug.println("video (" + video.title + ") year is unknown until its page is read");
       }
-      return true;
-    }
-    int year = Integer.parseInt(video.year);
-    if ((startDate != null && year < startDate.get(Calendar.YEAR)) || (endDate != null && year > endDate.get(Calendar.YEAR))) {
-      if (Debug.DEBUG) {
-        Debug.println("video (" + video.title + ", " + video.year + ") year is bad!");
-      }
+    } else if (!isYearInRange(video)) {
       return false;
     }
 
@@ -279,14 +274,41 @@ public class RegularSearcher extends AbstractSearcher {
     return true;
   }
 
+  private boolean isYearInRange(Video video) {
+    int year = Integer.parseInt(video.year);
+    if ((startDate != null && year < startDate.get(Calendar.YEAR)) || (endDate != null && year > endDate.get(Calendar.YEAR))) {
+      if (Debug.DEBUG) {
+        Debug.println("video (" + video.title + ", " + video.year + ") year is bad!");
+      }
+      return false;
+    }
+    return true;
+  }
+
+  private boolean isBanned(Video video) {
+    return title.isEmpty() && guiListener.isBanned(video.id, video.title, video.year);
+  }
+
   @Override
   protected boolean findImage(Video video) {
-    return VideoSearch.tooOldOrNonexistentImagePath(video) != null && !noImageTitles.contains(video.id);
+    // A title without a year needs its page for that too (see update())
+    return video.year.isEmpty() || (VideoSearch.tooOldOrNonexistentImagePath(video) != null && !noImageTitles.contains(video.id));
   }
 
   @Override
   protected Video update(Video video) throws Exception {
     video.summary = Connection.getSourceCode(VideoSearch.url(video), DomainType.VIDEO_INFO, cacheExpirationMs);
+    if (video.year.isEmpty()) { // Its entry showed no year (see addVideo())
+      if ((video.year = VideoSearch.getImdbTitleParts(video.summary).year).isEmpty()) {
+        if (Debug.DEBUG) {
+          Debug.println("video (" + video.title + ") year is unknown, even on its page!");
+        }
+        return null;
+      }
+      if (!isYearInRange(video) || isBanned(video)) {
+        return null;
+      }
+    }
     return video;
   }
 

@@ -47,8 +47,10 @@ import str.Str;
 import util.AbstractWorker.StateValue;
 import util.Constant;
 import util.IO;
+import util.MagnetLink;
 import util.MediaPlayer;
 import util.Regex;
+import util.ThreadUtil;
 import util.ThrowableUtil;
 import util.Worker;
 
@@ -166,6 +168,7 @@ public class StreamingTorrentUtil {
               } finally {
                 searcher.cancel(true);
                 setProgress(-1.0, "");
+                done();
                 guiListener.refreshPlaylistControls();
               }
             }
@@ -722,6 +725,11 @@ public class StreamingTorrentUtil {
   }
 
   static void playlistError(Throwable t, String msgKey, String msgReplacement) {
+    // VidMasta's exit stops (interrupts) what's playing, which is no problem to show. Nor can it be shown: the event dispatch thread can be the thread that's
+    // exiting (System.exit() waits there for the shutdown hooks), and then the error would wait for it forever, and so would the rest of the stream's own stop.
+    if (ThreadUtil.isExiting()) {
+      return;
+    }
     guiListener.playlistError(Str.str(msgKey, msgReplacement) + Constant.STD_NEWLINE2 + ThrowableUtil.toString(ThrowableUtil.rootCause(t)));
   }
 
@@ -957,10 +965,17 @@ public class StreamingTorrentUtil {
       return groupIndex;
     }
 
+    // The download's ID is from its info hash (see MagnetLink.downloadID()), so that banning it bans every link to it, such as a search's. A torrent file from
+    // a magnet link is named after the hash of the whole link (see Magnet), which is the ID that older versions gave the download; one that was dropped on or
+    // pasted into the playlist is named after a hash of its contents (see streamTorrentFile()).
     @Override
-    public Long groupDownloadID() {
-      String torrentName;
-      return torrent == null ? Str.hashCode(uri) : Long.parseLong((torrentName = torrent.getName()).substring(0, torrentName.lastIndexOf('.')));
+    public List<Long> groupDownloadIDs() {
+      if (torrent == null) {
+        return MagnetLink.downloadIDs(uri);
+      }
+      long id = MagnetLink.downloadID(Base64.decodeBase64(groupID));
+      String torrentName = torrent.getName(), oldID = torrentName.substring(0, torrentName.lastIndexOf('.'));
+      return !Regex.isMatch(oldID, "-?\\d{1,19}+") || Long.parseLong(oldID) == id ? Collections.singletonList(id) : Arrays.asList(id, Long.parseLong(oldID));
     }
 
     @Override

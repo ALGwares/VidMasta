@@ -84,16 +84,38 @@ public class ThreadUtil {
       try {
         Exception e = new Exception("shutdown took over " + timeoutSecs + " seconds" + Constant.NEWLINE + threadDump(threadMXBean));
         e.setStackTrace(shutdownHook.getStackTrace()); // Empty if the caller's hook is done, and another one is stuck
-        if (Debug.DEBUG) {
-          Debug.print(e);
-        }
-        IO.write(Constant.APP_DIR + Constant.ERROR_LOG, e);
+        // Logged in a thread of its own, which this waits for only so long: a write that never ends (such as one to a disk that stopped answering, or the
+        // debug log's while another thread's write to it never ends) mustn't keep the JVM from halting
+        Thread logger = new Thread(() -> {
+          if (Debug.DEBUG) {
+            Debug.print(e);
+          }
+          IO.write(Constant.APP_DIR + Constant.ERROR_LOG, e);
+        }, "shutdown watchdog logger");
+        logger.setDaemon(true);
+        logger.start();
+        logger.join(5_000);
+      } catch (InterruptedException e) {/* Halts now */
       } finally { // Even if logging failed (such as with an Error), since the JVM would otherwise never exit
         Runtime.getRuntime().halt(0);
       }
     }, "shutdown watchdog");
     watchdog.setDaemon(true);
     watchdog.start();
+  }
+
+  // Whether the JVM is exiting (such as after System.exit()): once it has begun to run the shutdown hooks, it refuses new ones
+  public static boolean isExiting() {
+    Thread hook = new Thread(() -> {
+    });
+    Runtime runtime = Runtime.getRuntime();
+    try {
+      runtime.addShutdownHook(hook);
+      runtime.removeShutdownHook(hook);
+      return false;
+    } catch (IllegalStateException e) {
+      return true;
+    }
   }
 
   private ThreadUtil() {

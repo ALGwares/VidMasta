@@ -2,12 +2,15 @@ package main;
 
 import de.javasoft.plaf.synthetica.SyntheticaLookAndFeel;
 import debug.Debug;
+import debug.Watchdog;
 import gui.GUI;
 import gui.SplashScreen;
 import gui.UI;
 import i18n.I18n;
 import java.awt.EventQueue;
 import java.awt.Frame;
+import java.awt.GraphicsDevice;
+import java.awt.GraphicsEnvironment;
 import java.awt.Rectangle;
 import java.io.File;
 import java.io.InputStream;
@@ -32,6 +35,7 @@ import java.util.concurrent.Future;
 import java.util.regex.Pattern;
 import javax.swing.JOptionPane;
 import javax.swing.UIManager;
+import javax.swing.filechooser.FileSystemView;
 import listener.ContentType;
 import listener.FormattedNum;
 import listener.GuiListener;
@@ -82,6 +86,11 @@ public class Main implements WorkerListener {
 
   static {
     suppressStdOutput();
+    if (Debug.DEBUG) {
+      Debug.startLog(new File(Constant.APP_DIR + Constant.DEBUG_LOG), new File(Constant.APP_DIR + Constant.OLD_DEBUG_LOG));
+      Debug.println(Constant.APP_TITLE + ' ' + Constant.APP_VERSION + " started (Java " + System.getProperty("java.version") + ", " + System.getProperty(
+              "sun.arch.data.model", "?") + "-bit, " + System.getProperty("os.name") + ' ' + System.getProperty("os.version") + ')');
+    }
     System.setProperty("https.protocols", "TLSv1.2");
     System.setProperty("jdk.tls.allowUnsafeServerCertChange", String.valueOf(true));
     System.setProperty("sun.security.ssl.allowUnsafeRenegotiation", String.valueOf(true));
@@ -117,6 +126,10 @@ public class Main implements WorkerListener {
       if (Debug.DEBUG) {
         Debug.print(e);
       }
+      // An exit chosen while VidMasta starts (such as File > Exit once the window shows) stops what the rest of the start needs, such as the workers
+      if (ThreadUtil.isExiting()) {
+        return;
+      }
       JOptionPane.showMessageDialog(null, ThrowableUtil.toString(e), Constant.APP_TITLE, Constant.ERROR_MSG);
       IO.write(Constant.APP_DIR + Constant.ERROR_LOG, e);
       System.exit(-1);
@@ -127,10 +140,32 @@ public class Main implements WorkerListener {
     final SplashScreen splashScreen = new SplashScreen();
     splashScreen.setVisible(true);
     final Rectangle initialSplashScreenBounds = splashScreen.getBounds();
+    if (Constant.WINDOWS) {
+      // Where Java draws without Direct3D (with GDI, where it can't use Direct3D), a screen's first GraphicsDevice.getConfigurations() asks Windows about
+      // each of its pixel formats, which loads its OpenGL driver: up to a second, or many more while VidMasta starts (the event dispatch thread once waited
+      // 9.8 s). Swing does that in the event dispatch thread for the first tooltip, so it's done here instead, while the window is made, as Java keeps the
+      // answer. With Direct3D, it takes about a millisecond.
+      Worker.submit(() -> {
+        for (GraphicsDevice screen : GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices()) {
+          screen.getConfigurations();
+        }
+      });
+      // A file chooser asks Windows' shell for the folder it starts in (the user's documents) and, for the look and feel's list of files, the desktop's icon,
+      // as it's made, in the event dispatch thread when it's first used (see GUI). The first time a process asks for them, the shell loads what it needs for
+      // them: the first file chooser took 1.2-2.2 s to show on Windows 7, and 5-17 s in Windows 10 and 11 test VMs whose shell files weren't in memory
+      // (0.6-1.9 s with this). So they're asked for here instead, while the window is made, as the shell keeps what it loaded.
+      Worker.submit(() -> {
+        FileSystemView fileSystemView = FileSystemView.getFileSystemView();
+        fileSystemView.getDefaultDirectory();
+        fileSystemView.getSystemIcon(fileSystemView.getHomeDirectory());
+      });
+    }
 
     final Main main = new Main();
     final GUI gui = (GUI) main.gui;
-    Connection.init(gui, main::areWorkersDone);
+    Watchdog.start(); // For the debug log, once the GUI is made, which takes a while
+    // A summary's storyline and episodes come after the summary shows, so searching is only done once they've come too
+    Connection.init(gui, () -> main.areWorkersDone() && VideoFinder.areSummaryWorkersDone());
     StreamingTorrentUtil.init(gui, main);
     Magnet.startNetworkAdapterMonitor(gui);
 
@@ -147,6 +182,7 @@ public class Main implements WorkerListener {
         // as when it waits for disk writes that stalled), long after VidMasta's window is gone, and BiglyBT's own way out (System.exit()) doesn't work
         // during shutdown.
         ThreadUtil.haltIfShutdownHangs(SHUTDOWN_TIMEOUT_SECS);
+        Watchdog.exiting(); // For the debug log, before the workers are stopped
         stopAnsweringInstances();
         gui.saveUserSettings();
         gui.savePlaylist();
@@ -197,6 +233,9 @@ public class Main implements WorkerListener {
         } catch (Exception e) {
           if (Debug.DEBUG) {
             Debug.print(e);
+          }
+          if (ThreadUtil.isExiting()) { // As in init()
+            return;
           }
           JOptionPane.showMessageDialog(null, ThrowableUtil.toString(e), Constant.APP_TITLE, Constant.ERROR_MSG);
           IO.write(Constant.APP_DIR + Constant.ERROR_LOG, e);

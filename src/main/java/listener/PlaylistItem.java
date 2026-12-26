@@ -1,6 +1,7 @@
 package listener;
 
 import java.io.File;
+import java.util.List;
 
 public interface PlaylistItem {
 
@@ -28,7 +29,8 @@ public interface PlaylistItem {
 
   int groupIndex();
 
-  Long groupDownloadID();
+  // The IDs of the item's download, which bans are saved by: its ID, then any other that older versions gave it, so that bans they saved still apply
+  List<Long> groupDownloadIDs();
 
   String name();
 

@@ -41,10 +41,10 @@ public class Constant implements IOConstant {
   public static final String TXT = ".txt", HTML = ".html", TORRENT = ".torrent";
   public static final String DOWNLOAD_LINK_INFO_PROXY_INDEX = "torrentDbProxyIndex" + TXT;
   public static final String DOWNLOAD_LINK_INFO2_MIRROR_INDEX = "torrentDb2MirrorIndex" + TXT;
-  public static final int UPDATE_FILE_VERSION = 112;
+  public static final int UPDATE_FILE_VERSION = 113;
   public static final String UPDATE_FILE = "update" + UPDATE_FILE_VERSION + TXT;
   public static final String UPDATE_BACKUP_FILE = "updateBackup" + UPDATE_FILE_VERSION + TXT;
-  public static final int SETTINGS_LEN = 85, LOCALE_SETTING_INDEX = 73;
+  public static final int SETTINGS_LEN = 88, LOCALE_SETTING_INDEX = 73;
   public static final int SETTINGS_VERSION = 11;
   public static final String PROFILE = "profile" + SETTINGS_VERSION + "_";
   public static final String USER_SETTINGS = "userSettings" + SETTINGS_VERSION + TXT;
@@ -59,6 +59,7 @@ public class Constant implements IOConstant {
   public static final String BANNED_TITLES = "bannedTitles" + TXT, BANNED_DOWNLOAD_IDS = "bannedDownloadIDs" + TXT;
   public static final String PROXIES = "proxies" + TXT;
   public static final String ERROR_LOG = "errorLog" + TXT;
+  public static final String DEBUG_LOG = "vidmasta.log", OLD_DEBUG_LOG = "vidmasta.old.log"; // Debug's output, when Debug.DEBUG is true
   public static final String NO_PROXY = "NO PROXY";
   public static final String INFINITY = "infinity";
   public static final String CUT = "Cut", COPY = "Copy", PASTE = "Paste";

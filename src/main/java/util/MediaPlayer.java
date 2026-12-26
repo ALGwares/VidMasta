@@ -92,6 +92,43 @@ public class MediaPlayer {
           Debug.print(e);
         }
       }
+      cachePlugins();
+    }
+  }
+
+  // The media player's zip has no cache of its plugins (its installer makes one), and without one, each start of the media player loads all of its plugins (364
+  // DLLs) to find out what they do, instead of only the ones it uses (23-34). Measured on Windows 7, a summary's speech then made its window after 0.3 s
+  // instead of 0.1, and from files never loaded before (as after unzipping), after 5.6 s instead of 0.4. So the cache is made once, with the media player's
+  // own program for that, which writes it under another name and then renames it, so the media player never reads a cache that's only partly written.
+  private static void cachePlugins() {
+    try {
+      File mediaPlayer = IO.findFile(MEDIA_PLAYER_DIR, Regex.pattern(763));
+      if (mediaPlayer == null) {
+        return;
+      }
+      File dir = mediaPlayer.getParentFile(), pluginsDir = new File(dir, "plugins"), pluginsCache = new File(pluginsDir, "plugins.dat");
+      File pluginsCacheMaker = new File(dir, "vlc-cache-gen.exe");
+      if (pluginsCache.exists() || !pluginsDir.isDirectory() || !pluginsCacheMaker.isFile()) {
+        return;
+      }
+      long start = System.nanoTime();
+      // Its output is discarded: when it can't write the cache, it prints nothing and still exits with 0, so only the missing cache shows that
+      Process process = (new ProcessBuilder(pluginsCacheMaker.getPath(), pluginsDir.getPath())).redirectErrorStream(true).redirectOutput(new File("NUL"))
+              .start();
+      boolean isDone = process.waitFor(2, TimeUnit.MINUTES);
+      if (!isDone) {
+        process.destroy();
+      }
+      if (Debug.DEBUG) {
+        Debug.println("media player plugin cache " + (pluginsCache.exists() ? "made" : "not made") + " in " + TimeUnit.NANOSECONDS.toMillis(System.nanoTime()
+                - start) + " ms (" + (isDone ? "exit code " + process.exitValue() : "timed out") + ')');
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt(); // The cache is still made
+    } catch (Exception e) {
+      if (Debug.DEBUG) {
+        Debug.print(e);
+      }
     }
   }
 
@@ -302,9 +339,7 @@ public class MediaPlayer {
       }
 
       Process mediaPlayer = open(args, host, playAndExit, startMinimized, quality, title, false, errorAction);
-      if (!startMinimized) {
-        awaitWindow(mediaPlayer);
-      }
+      awaitWindow(mediaPlayer, startMinimized);
 
       return true;
     } catch (InterruptedException e) {
@@ -335,18 +370,21 @@ public class MediaPlayer {
     return downloads;
   }
 
-  // Shows that the media player is opening until its window is visible, since it can take a while to start (or until it exits, or a time limit passes)
-  private static void awaitWindow(Process mediaPlayer) throws InterruptedException {
+  // Shows that the media player is opening until its window is visible, since it can take a while to start (or until it exits, or a time limit passes). Started
+  // minimized (as for a summary's speech), it keeps its window hidden and shows only its icon in the notification area, which it makes with its windows: then
+  // it's open once it has made a window.
+  private static void awaitWindow(Process mediaPlayer, boolean startMinimized) throws InterruptedException {
     Connection.setStatusBar(Str.str("openingMediaPlayer") + "...");
     try {
+      long start = System.nanoTime(); // Before the process's ID, which can take a while on Java 8 (the first time JNA's Kernel32 is used)
       int processId = WindowsUtil.processId(mediaPlayer);
-      long start = System.nanoTime();
-      boolean isVisible;
-      while (!(isVisible = WindowsUtil.hasVisibleWindow(processId)) && mediaPlayer.isAlive() && System.nanoTime() - start < MAX_OPENING_NANOS) {
+      boolean isOpen;
+      while (!(isOpen = WindowsUtil.hasWindow(processId, !startMinimized)) && mediaPlayer.isAlive() && System.nanoTime() - start < MAX_OPENING_NANOS) {
         Thread.sleep(100);
       }
       if (Debug.DEBUG) {
-        Debug.println("media player " + (isVisible ? "window visible" : (mediaPlayer.isAlive() ? "window still not visible" : "exited")) + " after "
+        String window = (startMinimized ? "made" : "visible");
+        Debug.println("media player " + (isOpen ? "window " + window : (mediaPlayer.isAlive() ? "window still not " + window : "exited")) + " after "
                 + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) + " ms");
       }
     } catch (InterruptedException e) {

@@ -7,6 +7,7 @@ import java.net.URLEncoder;
 import java.text.DateFormat;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Collection;
 import java.util.Collections;
@@ -30,16 +31,9 @@ import util.Regex;
 public class VideoSearch {
 
   private static final Random rand = new Random();
-  private static final int NUM_SEARCH_ENGINES;
-  private static final List<String> searchEngines;
-
-  static {
-    NUM_SEARCH_ENGINES = Integer.parseInt(Str.get(622));
-    searchEngines = new ArrayList<String>(NUM_SEARCH_ENGINES);
-    for (int i = 0; i < NUM_SEARCH_ENGINES; i++) {
-      searchEngines.add(Str.get(i));
-    }
-  }
+  // The URLs to which a search query is added
+  private static final List<String> searchEngines = Arrays.stream(Regex.split(992, Constant.SEPARATOR1)).filter(searchEngine -> !searchEngine.isEmpty())
+          .collect(Collectors.toList());
 
   public static boolean isImdbVideoType(String sourceCode, boolean isTVShow) {
     return isImdbVideoType(sourceCode, isTVShow ? 586 : 587);
@@ -55,10 +49,9 @@ public class VideoSearch {
 
   public static String getTitleLink(String title, String year, long cacheExpirationMs) throws Exception {
     String encodedQuery = URLEncoder.encode(Regex.clean(title) + (year.isEmpty() ? "" : ' ' + year) + Str.get(76), Constant.UTF8), result = "";
-    for (int i = 0; i < NUM_SEARCH_ENGINES; i++) {
-      File sourceCodeFile = new File(Constant.CACHE_DIR + Str.hashPath(searchEngines.get(i) + encodedQuery) + Constant.HTML);
-      if (sourceCodeFile.exists() && !(result = Regex.firstMatch(IO.read(sourceCodeFile), 619)).isEmpty() && !(result = URLDecoder.decode(result,
-              Constant.UTF8)).isEmpty()) {
+    for (String searchEngine : searchEngines) {
+      File sourceCodeFile = cacheFile(searchEngine, encodedQuery);
+      if (sourceCodeFile.exists() && !(result = titleLink(IO.read(sourceCodeFile))).isEmpty()) {
         result = Str.get(96) + result;
         break;
       }
@@ -75,11 +68,15 @@ public class VideoSearch {
     List<String> engines = new ArrayList<String>(searchEngines);
     boolean noResultFound = false;
 
-    for (int i = NUM_SEARCH_ENGINES; i > 0; i--) {
+    for (int i = engines.size(); i > 0; i--) {
       String searchEngine = engines.get(rand.nextInt(i));
+      String sameFreshTitleLink = sameFreshTitleLink(searchEngine, encodedQuery, cacheExpirationMs);
+      if (!sameFreshTitleLink.isEmpty()) {
+        return Str.get(96) + sameFreshTitleLink;
+      }
       try {
-        String result = Regex.firstMatch(Connection.getSourceCode(searchEngine + encodedQuery, DomainType.SEARCH_ENGINE, showStatus, cacheExpirationMs), 619);
-        if (!result.isEmpty() && !(result = URLDecoder.decode(result, Constant.UTF8)).isEmpty()) {
+        String result = titleLink(Connection.getSourceCode(searchEngine + encodedQuery, DomainType.SEARCH_ENGINE, showStatus, cacheExpirationMs));
+        if (!result.isEmpty()) {
           return Str.get(96) + result;
         }
         noResultFound = true;
@@ -91,13 +88,65 @@ public class VideoSearch {
           throw e;
         }
         if (Debug.DEBUG) {
-          Debug.println("Retrying search query (" + encodedQuery + "): " + e.url);
+          Debug.println("Retrying search query (" + encodedQuery + ") with another search engine, as this one failed: " + (e.url == null ? searchEngine
+                  + encodedQuery : e.url));
         }
       }
       engines.remove(searchEngine);
     }
 
     return null;
+  }
+
+  // The search engine's title link for the query, if its cached copy of the results is too old (so getting it would refresh it) and another search engine's
+  // copy that isn't too old has the same title link: the search engine agreed with that one when it was last asked, so it isn't asked again yet. Otherwise
+  // "", and the copy is refreshed as usual: a copy without a title link (none found, or no copy) always is, whatever the others have, as is one whose title
+  // link differs from those of the copies that aren't too old.
+  private static String sameFreshTitleLink(String searchEngine, String encodedQuery, long cacheExpirationMs) {
+    try {
+      File sourceCodeFile = cacheFile(searchEngine, encodedQuery);
+      String oldTitleLink;
+      if (cacheExpirationMs <= 0 || !IO.isFileTooOld(sourceCodeFile, cacheExpirationMs) || (oldTitleLink = cachedTitleLink(sourceCodeFile)).isEmpty()) {
+        return "";
+      }
+      for (String otherSearchEngine : searchEngines) {
+        File otherSourceCodeFile;
+        if (!otherSearchEngine.equals(searchEngine) && (otherSourceCodeFile = cacheFile(otherSearchEngine, encodedQuery)).exists() && !IO.isFileTooOld(
+                otherSourceCodeFile, cacheExpirationMs) && oldTitleLink.equals(cachedTitleLink(otherSourceCodeFile))) {
+          if (Debug.DEBUG) {
+            Debug.println("not refreshing " + searchEngine + encodedQuery + " (" + oldTitleLink + "): " + otherSearchEngine + encodedQuery + " has the"
+                    + " same title link and isn't too old");
+          }
+          return oldTitleLink;
+        }
+      }
+    } catch (Exception e) {
+      if (Debug.DEBUG) {
+        Debug.print(e);
+      }
+    }
+    return "";
+  }
+
+  // Where Connection keeps its copy of a search engine's results for a query (see Connection.getSourceCode())
+  private static File cacheFile(String searchEngine, String encodedQuery) {
+    return new File(Constant.CACHE_DIR + Str.hashPath(searchEngine + encodedQuery) + Constant.HTML);
+  }
+
+  // The title link (see titleLink()) in a search engine's cached copy of a query's results, or "" if it has none, as in a copy that Connection doesn't use
+  // from the cache (Str 898: an empty page or a website's check)
+  private static String cachedTitleLink(File sourceCodeFile) throws Exception {
+    if (!sourceCodeFile.exists()) {
+      return "";
+    }
+    String sourceCode = IO.read(sourceCodeFile);
+    return (Regex.isMatch(sourceCode, 898) ? "" : titleLink(sourceCode));
+  }
+
+  // A search engine's title link in a page of its results (Str 619, URL-decoded), without Str 96's start, or "" if it has none
+  private static String titleLink(String sourceCode) throws Exception {
+    String titleLink = Regex.firstMatch(sourceCode, 619);
+    return (titleLink.isEmpty() ? "" : URLDecoder.decode(titleLink, Constant.UTF8));
   }
 
   public static TitleParts getImdbTitleParts(String sourceCode) {
